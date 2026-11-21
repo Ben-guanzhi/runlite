@@ -3,9 +3,11 @@ package logs
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runlite/internal/netx"
 	"strings"
 	"sync"
@@ -13,10 +15,11 @@ import (
 )
 
 type Line struct {
-	Seq  int    `json:"seq"`
-	TS   string `json:"ts,omitempty"`
-	Err  bool   `json:"err,omitempty"`
-	Text string `json:"text"`
+	Seq   int    `json:"seq"`
+	TS    string `json:"ts,omitempty"`
+	Err   bool   `json:"err,omitempty"`
+	Text  string `json:"text"`
+	Level string `json:"level,omitempty"` // TRACE, DEBUG, INFO, WARN, ERROR
 }
 
 const maxLineBytes = 1 << 20 // 1MB 以上按截断处理，避免单行刷爆内存
@@ -159,6 +162,27 @@ func (l *Log) Tail(n int, since int) []Line {
 		out = out[len(out)-n:]
 	}
 	return out
+}
+
+// TailWithLevels 返回 seq 之后的行，同时检测级别并返回着色后的文本。
+// 返回：[行列表，各级别统计]
+func (l *Log) TailWithLevels(n int, since int, levelFilter string) ([]Line, []string) {
+	lines := l.Tail(n, since)
+	result, stats := colorizedLines(lines, false)
+
+	// 按级别过滤
+	if levelFilter != "" {
+		var filtered []Line
+		filterUpper := strings.ToUpper(levelFilter)
+		for _, ln := range result {
+			if ln.Level == filterUpper || ln.Level == "" && strings.Contains(strings.ToUpper(ln.Text), filterUpper) {
+				filtered = append(filtered, ln)
+			}
+		}
+		return filtered, stats
+	}
+
+	return result, stats
 }
 
 // defaultFileTail 与内存环形缓冲的默认容量一致：n<=0 时都只给最近这么多行。
@@ -471,4 +495,195 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// ---- 失败原因提取（jrunner LogConsole.errorSummary 的 Go 移植）----
+
+var reCausedBy = regexp.MustCompile(`(?i)Caused by:\s*(.*)`)
+var reAppFailed = regexp.MustCompile(`(?i)APPLICATION FAILED TO START`)
+var reWhatWentWrong = regexp.MustCompile(`(?i)What went wrong`)
+var reBuildFailed = regexp.MustCompile(`(?i)BUILD FAILURE`)
+
+// ExtractFailure 从日志行里提取启动失败的根因摘要。
+// 优先级：最后一个 "Caused by:" → "APPLICATION FAILED TO START"（连同后续 2 行）
+// → "What went wrong"（后续 1 行）。只在有明确失败标记时返回内容，
+// 正常日志不返回最后一行（那可能是"Started Application in 5 seconds"）。
+func ExtractFailure(lines []Line) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	// 从后往前找最后一个 Caused by:
+	var lastCaused string
+	var appFailedLine, whatWentLine int = -1, -1
+
+	for i := len(lines) - 1; i >= 0; i-- {
+		text := strings.TrimSpace(lines[i].Text)
+		if text == "" {
+			continue
+		}
+		if m := reCausedBy.FindStringSubmatch(text); m != nil {
+			lastCaused = strings.TrimSpace(m[1])
+			break // 从后往前，第一个遇到的就是最后一个
+		}
+		if appFailedLine == -1 && reAppFailed.MatchString(text) {
+			appFailedLine = i
+		}
+		if whatWentLine == -1 && reWhatWentWrong.MatchString(text) {
+			whatWentLine = i
+		}
+	}
+
+	if lastCaused != "" {
+		return "Caused by: " + lastCaused
+	}
+	if appFailedLine >= 0 {
+		var parts []string
+		for i := appFailedLine; i < len(lines) && i <= appFailedLine+2; i++ {
+			t := strings.TrimSpace(lines[i].Text)
+			if t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, " / ")
+	}
+	if whatWentLine >= 0 && whatWentLine+1 < len(lines) {
+		t := strings.TrimSpace(lines[whatWentLine+1].Text)
+		if t != "" && !reBuildFailed.MatchString(t) {
+			return "What went wrong: " + t
+		}
+	}
+	return ""
+}
+
+// ---- 日志级别检测与着色 ----
+
+var reLogLevel = regexp.MustCompile(`(?i)(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|SEVERE)`)
+
+// detectLevel 根据日志行文本检测日志级别，返回空表示未匹配。
+func detectLevel(text string) string {
+	matches := reLogLevel.FindString(strings.ToUpper(text))
+	if matches != "" {
+		switch matches {
+		case "TRACE", "TRAC":
+			return "TRACE"
+		case "DEBUG":
+			return "DEBUG"
+		case "INFO":
+			return "INFO"
+		case "WARN", "WARNING":
+			return "WARN"
+		case "ERROR", "ERR":
+			return "ERROR"
+		case "FATAL", "SEVERE":
+			return "FATAL"
+		}
+	}
+	return ""
+}
+
+// DetectLevel 是 detectLevel 的导出形式：GUI 的级别过滤、着色与 MCP 的日志筛选
+// 都要用同一条判定规则，不能各写一份。
+func DetectLevel(text string) string { return detectLevel(text) }
+
+// WithLevels 返回带 Level 标注的副本（入参不动）。日志文件里没有级别字段——
+// 级别是读的时候按文本算出来的，所以每次取日志都在这里补一次，而不是把
+// 判定结果写进历史文件。
+func WithLevels(lines []Line) []Line {
+	if len(lines) == 0 {
+		return lines
+	}
+	out := make([]Line, len(lines))
+	copy(out, lines)
+	for i := range out {
+		if out[i].Level == "" {
+			out[i].Level = detectLevel(out[i].Text)
+		}
+	}
+	return out
+}
+
+// colorizeLine 对日志行进行 ANSI 着色：根据级别返回带颜色的版本。
+// 注意：这是纯 CLI 输出用，不处理 GUI 内嵌编辑器的高亮（那需要不同的实现）。
+func colorizeLine(ln Line, keepANSI bool) (colored string) {
+	if !keepANSI && ln.Text != "" {
+		// 如果原来就有 ANSI，先剥离再重新加
+		ln.Text = stripANSI(ln.Text)
+	}
+
+	level := ln.Level
+	if level == "" {
+		level = detectLevel(ln.Text)
+	}
+
+	if !keepANSI || level == "" {
+		return ln.Text
+	}
+
+	// 按级别配色：红色 ERROR，黄色 WARN，绿色 INFO，青色 DEBUG，白色 TRACE
+	colorCode := func(code int) string {
+		return fmt.Sprintf("\033[%dm", code)
+	}
+	reset := "\033[0m"
+
+	var fgColor string
+	switch level {
+	case "TRACE":
+		fgColor = colorCode(37) // white
+	case "DEBUG":
+		fgColor = colorCode(36) // cyan
+	case "INFO":
+		fgColor = colorCode(32) // green
+	case "WARN", "WARNING":
+		fgColor = colorCode(33) // yellow
+	case "ERROR", "FATAL", "SEVERE":
+		fgColor = colorCode(31) // red
+	default:
+		return ln.Text
+	}
+
+	return fgColor + ln.Text + reset
+}
+
+// colorizedLines 对一行行日志进行级别检测和着色，同时填充 Level 字段。
+func colorizedLines(lines []Line, keepANSI bool) ([]Line, []string) {
+	result := make([]Line, len(lines))
+	for i, ln := range lines {
+		level := ln.Level
+		if level == "" {
+			level = detectLevel(ln.Text)
+			result[i].Level = level
+		} else {
+			result[i].Level = level
+		}
+		if !keepANSI || level == "" {
+			result[i].Text = ln.Text
+		} else {
+			result[i].Text = colorizeLine(Line{Seq: ln.Seq, TS: ln.TS, Err: ln.Err, Text: ln.Text}, true)
+		}
+	}
+
+	// 收集各等级行数统计
+	stats := map[string]int{"TRACE": 0, "DEBUG": 0, "INFO": 0, "WARN": 0, "ERROR": 0, "FATAL": 0}
+	for _, ln := range lines {
+		level := ln.Level
+		if level == "" {
+			level = detectLevel(ln.Text)
+		}
+		if level != "" {
+			stats[level]++
+		}
+	}
+
+	return result, formatStats(stats)
+}
+
+func formatStats(stats map[string]int) []string {
+	var out []string
+	order := []string{"FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"}
+	for _, lvl := range order {
+		if n := stats[lvl]; n > 0 {
+			out = append(out, fmt.Sprintf("%s: %d", lvl, n))
+		}
+	}
+	return out
 }
