@@ -1,6 +1,7 @@
 package project
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,8 +24,8 @@ func TestPutDoesNotDeadlock(t *testing.T) {
 			Configs: []LaunchConfig{{ID: "c1", Task: "spring-boot:run"}}}); err != nil {
 			t.Error(err)
 		}
-		if err := r.Put(&Project{ID: "b", Name: "b", Dir: "/b", Kind: KindNode,
-			Configs: []LaunchConfig{{ID: "c1", Task: "run dev"}}}); err != nil {
+		if err := r.Put(&Project{ID: "b", Name: "b", Dir: "/b", Kind: KindGradle,
+			Configs: []LaunchConfig{{ID: "c1", Task: "bootRun"}}}); err != nil {
 			t.Error(err)
 		}
 		if got := len(r.Snapshot()); got != 2 {
@@ -145,5 +146,72 @@ func TestLoadRegistryToleratesEmptyFile(t *testing.T) {
 	}
 	if len(r.Snapshot()) != 0 {
 		t.Fatal("空文件应视为空注册表")
+	}
+}
+
+// TestRegistryRevisionBumpsAndConflicts 钉住乐观并发代数：整体替换 +1，
+// 锁内改字段 +1，过期代数被拒绝，0 表示跳过检查。
+func TestRegistryRevisionBumpsAndConflicts(t *testing.T) {
+	r, _ := LoadRegistry(filepath.Join(t.TempDir(), "projects.json"))
+	if err := r.Put(&Project{ID: "a", Name: "a", Dir: "/a", Kind: KindExec,
+		Configs: []LaunchConfig{{ID: "c", Task: "x"}}}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r.Resolve("a")
+	if got.Revision != 1 {
+		t.Fatalf("首次写入代数 = %d，想要 1", got.Revision)
+	}
+
+	if err := r.Put(&Project{ID: "a", Name: "a", Dir: "/a", Kind: KindExec,
+		Configs: []LaunchConfig{{ID: "c", Task: "y"}}}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r.Resolve("a")
+	if got.Revision != 2 {
+		t.Fatalf("整体替换后代数 = %d，想要 2", got.Revision)
+	}
+	if got.Configs[0].Task != "y" {
+		t.Fatalf("整体替换后内容 = %q", got.Configs[0].Task)
+	}
+
+	if _, err := r.Update("a", 1, func(p *Project) error { return nil }); err == nil {
+		t.Fatal("过期代数 1 应被拒绝")
+	} else {
+		var rc *RevisionConflict
+		if !errors.As(err, &rc) {
+			t.Fatalf("过期代数应返回 *RevisionConflict，实得 %T", err)
+		}
+		if rc.Expected != 1 || rc.Actual != 2 {
+			t.Fatalf("冲突信息 = %+v，想要 1→2", rc)
+		}
+	}
+	// 被拒绝的 Update 不应推进代数
+	got, _ = r.Resolve("a")
+	if got.Revision != 2 {
+		t.Fatalf("冲突后代数 = %d，想要仍为 2", got.Revision)
+	}
+
+	// expect=0 跳过检查（兼容老客户端）
+	if _, err := r.Update("a", 0, func(p *Project) error { return nil }); err != nil {
+		t.Fatalf("代数 0 应跳过检查: %v", err)
+	}
+	got, _ = r.Resolve("a")
+	if got.Revision != 3 {
+		t.Fatalf("跳过检查后代数 = %d，想要 3", got.Revision)
+	}
+}
+
+// TestRegistryReturnsCopies 钉住读路径给副本：外部改不到注册表里的真相。
+func TestRegistryReturnsCopies(t *testing.T) {
+	r, _ := LoadRegistry(filepath.Join(t.TempDir(), "projects.json"))
+	_ = r.Put(&Project{ID: "a", Name: "a", Dir: "/a", Kind: KindExec,
+		Configs: []LaunchConfig{{ID: "c", Task: "x", Args: []string{"one"}, Env: map[string]string{"K": "V"}}}})
+	got, _ := r.Resolve("a")
+	got.Configs[0].Task = "tampered"
+	got.Configs[0].Args[0] = "tampered"
+	got.Configs[0].Env["K"] = "tampered"
+	again, _ := r.Resolve("a")
+	if again.Configs[0].Task != "x" || again.Configs[0].Args[0] != "one" || again.Configs[0].Env["K"] != "V" {
+		t.Fatalf("副本被写回注册表: %+v", again.Configs[0])
 	}
 }

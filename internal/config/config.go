@@ -22,6 +22,7 @@ type Paths struct {
 	Runs     string
 	Settings string
 	Daemon   string
+	Effects  string
 }
 
 func DefaultHome() string {
@@ -42,6 +43,8 @@ func For(home string) *Paths {
 		Runs:     filepath.Join(home, "runs"),
 		Settings: filepath.Join(home, "settings.json"),
 		Daemon:   filepath.Join(home, "daemon.json"),
+		// 可撤回文件效果：日志与备份都在 effects/ 下（GUID 式的项目 id 做文件名）。
+		Effects: filepath.Join(home, "effects"),
 	}
 }
 
@@ -66,6 +69,29 @@ func LoadSettings(path string) (*Settings, error) {
 		s.RingSize = 2000
 	}
 	return s, nil
+}
+
+// SaveSettings 原子写回 settings.json。GUI 的设置面板改完就走这里；
+// 先写 .tmp 再 rename，避免写到一半的 daemon 读到半份配置。
+func SaveSettings(path string, s *Settings) error {
+	if s == nil {
+		return os.ErrInvalid
+	}
+	if s.RingSize <= 0 {
+		s.RingSize = 2000
+	}
+	raw, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 type DaemonInfo struct {

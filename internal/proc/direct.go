@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
+	"sync/atomic"
 
 	"runlite/internal/project"
 )
@@ -72,6 +72,34 @@ func (m *Manager) mvnClasspath(cfg *project.LaunchConfig, dir, cpFile string) er
 	return nil
 }
 
+// directClasspathSeq 是 classpath 临时文件的单调计数器。Windows 的 time.Now()
+// 分辨率约 15ms，快速循环里两次调用会拿到同一时间戳——计数器保证同进程内
+// 每次调用唯一。
+var directClasspathSeq atomic.Int64
+
+// directArgSeq 是 argfile 的单调计数器，与 directClasspathSeq 同理。
+// prepareDirectMain 的 classpath 文件已用计数器保证唯一，argfile 此前仍用
+// 秒级时间戳——同项目并发 direct-main（cfg.ID 恒为 "direct-main"）在同秒内
+// 生成同名 argfile，败者覆盖胜者，java 按败者的 profile/extra args 启动。
+var directArgSeq atomic.Int64
+
+// directClasspathFile 生成 classpath 临时文件名。必须唯一：prepareDirectMain
+// 在 Start 的 active 复查之前执行，两个并发同项目 Start 都用 cfg.ID="direct-main"，
+// 若文件名只按 projectID+cfgID 命名就会共享同一个文件——A 的 mvn 写、B 的 mvn
+// 覆盖、A 读到 B 的依赖清单，静默用错 classpath 启动。
+func directClasspathFile(runsDir, projectID, configID string) string {
+	seq := directClasspathSeq.Add(1)
+	return filepath.Join(runsDir, sanitize(projectID)+"-"+sanitize(configID)+"-"+
+		fmt.Sprintf("%06d", seq)+"-classpath.txt")
+}
+
+// directArgFile 生成 argfile 临时文件名，唯一性要求与 directClasspathFile 同理。
+func directArgFile(runsDir, projectID, configID string) string {
+	seq := directArgSeq.Add(1)
+	return filepath.Join(runsDir, sanitize(projectID)+"-"+sanitize(configID)+"-"+
+		fmt.Sprintf("%06d", seq)+".argfile")
+}
+
 // prepareDirectMain 是单 JVM 直跑的准备工作：解析 classpath → 写 argfile → 交出 argv。
 // 这一步要跑 mvn（可能几秒到几十秒），调用方必须保证没有持着 Manager 的全局锁。
 //
@@ -83,7 +111,7 @@ func (m *Manager) prepareDirectMain(cfg *project.LaunchConfig, dir string, proje
 	if err := os.MkdirAll(m.opt.RunsDir, 0o700); err != nil {
 		return nil, err
 	}
-	cpFile := filepath.Join(m.opt.RunsDir, sanitize(projectID)+"-"+sanitize(cfg.ID)+"-classpath.txt")
+	cpFile := directClasspathFile(m.opt.RunsDir, projectID, cfg.ID)
 	if err := m.mvnClasspath(cfg, dir, cpFile); err != nil {
 		return nil, err
 	}
@@ -100,7 +128,7 @@ func (m *Manager) prepareDirectMain(cfg *project.LaunchConfig, dir string, proje
 	modRel := plArg(cfg.Args)
 	classesDir := filepath.Join(modRel, "target", "classes")
 
-	argFile := filepath.Join(m.opt.RunsDir, sanitize(projectID)+"-"+sanitize(cfg.ID)+"-"+time.Now().Format("20060102-150405")+".argfile")
+	argFile := directArgFile(m.opt.RunsDir, projectID, cfg.ID)
 	if err := writeDirectMainArgfile(argFile, classesDir, cp, cfg.MainClass, cfg.Profile, extra); err != nil {
 		return nil, err
 	}

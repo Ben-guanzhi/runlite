@@ -1,6 +1,8 @@
 package detect
 
 import (
+	"archive/zip"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,20 +60,53 @@ func TestDetectMavenSpringBoot(t *testing.T) {
 	}
 }
 
-func TestDetectJavaWinsOverPackageJSON(t *testing.T) {
-	dir := t.TempDir()
-	write(t, dir, "pom.xml", `<project><artifactId>mixed</artifactId></project>`)
-	write(t, dir, "package.json", `{"name":"frontend","scripts":{"dev":"vite"}}`)
-	got, err := Detect(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Project.Kind != "maven" {
-		t.Fatalf("kind = %s, 期望 maven（Java 优先规则）", got.Project.Kind)
-	}
-	if !containsNote(got.Project.Notes, "按 Java 项目处理") {
-		t.Errorf("notes 未提示混合目录: %v", got.Project.Notes)
-	}
+// TestDetectRejectsNonSpringBootJava 钉住收窄后的边界：纯 Java（Maven/Gradle）
+// 没有 Boot 插件、也没有 @SpringBootApplication 时必须拒绝，并说清缺什么——
+// 这个编辑器只做 Spring Boot，收下一个永远起不来的工程比拒绝更糟。
+func TestDetectRejectsNonSpringBootJava(t *testing.T) {
+	t.Run("maven without boot", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "pom.xml", `<project><artifactId>plain</artifactId></project>`)
+		_, err := Detect(dir)
+		if err == nil {
+			t.Fatal("纯 Java Maven 工程必须被拒绝")
+		}
+		if !errors.Is(err, ErrNotSpringBoot) {
+			t.Errorf("err = %v, 期望包着 ErrNotSpringBoot", err)
+		}
+		if !strings.Contains(err.Error(), "spring-boot-maven-plugin") {
+			t.Errorf("错误信息应点名缺什么: %v", err)
+		}
+	})
+	t.Run("gradle without boot", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "build.gradle", `plugins { id 'java' }`)
+		_, err := Detect(dir)
+		if err == nil {
+			t.Fatal("纯 Java Gradle 工程必须被拒绝")
+		}
+		if !errors.Is(err, ErrNotSpringBoot) {
+			t.Errorf("err = %v, 期望包着 ErrNotSpringBoot", err)
+		}
+	})
+	t.Run("mixed dir prefers spring boot", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "pom.xml", `<?xml version="1.0" encoding="UTF-8"?>
+<project><artifactId>mixed</artifactId>
+  <build><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build>
+</project>`)
+		write(t, dir, "package.json", `{"name":"frontend","scripts":{"dev":"vite"}}`)
+		got, err := Detect(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Project.Kind != "maven" {
+			t.Fatalf("kind = %s, 期望 maven（Spring Boot 优先）", got.Project.Kind)
+		}
+		if !containsNote(got.Project.Notes, "按 Spring Boot 后端处理") {
+			t.Errorf("notes 未提示混合目录: %v", got.Project.Notes)
+		}
+	})
 }
 
 func TestDetectGradleWrapperAndPropertiesPort(t *testing.T) {
@@ -93,30 +128,64 @@ func TestDetectGradleWrapperAndPropertiesPort(t *testing.T) {
 	}
 }
 
-func TestDetectNodePnpmDevScript(t *testing.T) {
+// TestDetectRejectsNodeProject 钉住"只支持 Spring Boot"：Node/前端工程被拒绝，
+// 且错误里点明它是 Node 工程而不是含糊的"无法识别"。
+func TestDetectRejectsNodeProject(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "package.json", `{"name":"web","scripts":{"build":"vite build","dev":"vite --port 5173"}}`)
 	write(t, dir, "pnpm-lock.yaml", "")
-	got, err := Detect(dir)
-	if err != nil {
-		t.Fatal(err)
+	_, err := Detect(dir)
+	if err == nil {
+		t.Fatal("Node 工程必须被拒绝")
 	}
-	cfg, _ := got.Project.ActiveConfig()
-	if cfg.Task != "run dev" {
-		t.Errorf("task = %q, 期望 run dev", cfg.Task)
+	if !errors.Is(err, ErrNotSpringBoot) {
+		t.Errorf("err = %v, 期望包着 ErrNotSpringBoot", err)
 	}
-	if cfg.Port != 5173 {
-		t.Errorf("port = %d, 期望 5173", cfg.Port)
-	}
-	if !containsNote(got.Project.Notes, "pnpm") {
-		t.Errorf("notes 未记录包管理器: %v", got.Project.Notes)
+	if !strings.Contains(err.Error(), "Node") {
+		t.Errorf("错误信息应点明 Node 工程: %v", err)
 	}
 }
 
+// writeBootJar 造一个"看起来像 Spring Boot 可执行 jar"的最小 zip：只要
+// META-INF/MANIFEST.MF 里带 Spring Boot 的启动器/Start-Class，就认为它能跑。
+func writeBootJar(t *testing.T, dir, rel, manifest string) {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("META-INF/MANIFEST.MF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(manifest)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const bootManifest = "Manifest-Version: 1.0\r\n" +
+	"Main-Class: org.springframework.boot.loader.launch.JarLauncher\r\n" +
+	"Start-Class: com.example.demo.DemoApplication\r\n" +
+	"Spring-Boot-Version: 3.2.0\r\n\r\n"
+
+// TestDetectJarSkipsSourcesArtifacts 钉住"只接受真正的 Boot 可执行 jar"：
+// 依赖 jar / -sources.jar 都不该被当成可运行产物。
 func TestDetectJarSkipsSourcesArtifacts(t *testing.T) {
 	dir := t.TempDir()
+	// 一个普通 jar：没有 Boot 的 manifest，不能被当成 Boot 产物。
 	write(t, dir, "target/app-1.0.0-sources.jar", "x")
-	write(t, dir, "target/app-1.0.0.jar", "x")
+	write(t, dir, "target/lib-dep.jar", "x")
+	writeBootJar(t, dir, "target/app-1.0.0.jar", bootManifest)
+
 	got, err := Detect(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +196,20 @@ func TestDetectJarSkipsSourcesArtifacts(t *testing.T) {
 	cfg, _ := got.Project.ActiveConfig()
 	if cfg.Task != "-jar target/app-1.0.0.jar" {
 		t.Errorf("task = %q", cfg.Task)
+	}
+}
+
+// TestDetectRejectsPlainJar 一个不是 Boot 产物的 jar 不能被直接接管：
+// "java -jar 某个依赖 jar" 只会失败，添加时就该拒绝。
+func TestDetectRejectsPlainJar(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "target/app.jar", "not a real zip")
+	_, err := Detect(dir)
+	if err == nil {
+		t.Fatal("普通 jar 应被拒绝")
+	}
+	if !errors.Is(err, ErrNotSpringBoot) {
+		t.Errorf("err = %v, 期望包着 ErrNotSpringBoot", err)
 	}
 }
 
@@ -267,23 +350,14 @@ func TestDetectMultiModuleBoot(t *testing.T) {
 	if !containsNote(got.Project.Notes, "lgsy-app-module/lgsy-app-start") {
 		t.Errorf("notes = %q, 期望说明启动模块位置", got.Project.Notes)
 	}
-	// 反面对照：这条 -pl 路径不能被所有项目共用。纯聚合、模块里也没有 boot 插件时，
-	// 必须回到"只有 package"的旧结论，不然每个 maven 项目都会得到一个假的可跑配置。
+	// 反面对照：这条 -pl 路径不能被所有项目共用。纯聚合、模块里也没有 boot 插件
+	// （也没有 @SpringBootApplication）时，整个目录已经不是 Spring Boot 工程，
+	// 必须明确拒绝，而不是降级成"只有 package"的假结论。
 	write(t, dir, "lgsy-app-module/lgsy-app-start/pom.xml", `<project xmlns="http://maven.apache.org/POM/4.0.0">
   <artifactId>lgsy-app-start</artifactId></project>`)
-	got2, err := Detect(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg2, err := got2.Project.ActiveConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg2.Task == "spring-boot:run" {
-		t.Errorf("模块里已删掉 boot 插件，仍然给出 spring-boot:run：args=%v", cfg2.Args)
-	}
-	if !containsNote(got2.Project.Notes, "未声明 spring-boot-maven-plugin") {
-		t.Errorf("notes = %q, 期望回到没有可跑配置的提示", got2.Project.Notes)
+	_, err = Detect(dir)
+	if !errors.Is(err, ErrNotSpringBoot) {
+		t.Fatalf("模块里已删掉 boot 插件，仍被当成 Spring Boot 工程：err=%v", err)
 	}
 }
 

@@ -88,6 +88,12 @@ type Run struct {
 	// misses 记录连续多少次"进程查不到"。外部工具会偶发失败，
 	// 单次负样本不足以判定进程已消失，否则活着的 mvn 会被误标成 zombie。
 	misses int
+	// removed 标记项目已被 Remove 注销。Remove 异步 kill 进程后，进程退出
+	// 收尾（finish）不能再写 meta——否则刚删掉的 meta 被写回来，daemon
+	// 重启时 Reclaim globs RunsDir 又把它推回 history，移除项目的运行记录
+	// "复活"。与 Stopped 的区别：Stopped 是正常停止（要记录），removed 是
+	// 项目注销（不记录）。
+	removed bool
 }
 
 func (r *Run) Uptime() time.Duration {
@@ -252,14 +258,25 @@ func (m *Manager) Start(spec StartSpec) (*Run, error) {
 	lg.Append(false, "$ "+r.Cmd)
 	lg.Append(false, "  工作目录: "+r.Dir)
 	lg.Append(false, "  环境: "+strings.Join(envSummary(cmd.Env, p.Kind), "  "))
-	// baseline 必须在 cmd.Start() 之前取：进程起来后、取快照前它就可能已经监听，
-	// 那个端口于是落在 baseline 里，差集永远认不出它（本机实测：子进程 60ms 内
-	// 绑定完成，runlite 一直报"没有监听端口"）。
-	baseline := netx.SnapshotPorts()
+
+	// 系统调用移出临界区（与 Reclaim 的两段化同一纪律）：SnapshotPorts 起
+	// netstat/tasklist、cmd.Start 是 fork+execve，抱着 m.mu 等内核会让所有其他
+	// Start/Stop/Reclaim/Get/List 在锁上排队。锁圈两段记账突变：冲突检查 +
+	// Run 构造（上段，到此为止），进程起来后的 active/meta 登记（下段）。
+	// 锁外窗口内同一项目的并发 Start 由下段的 active 复查挡住——输家把自己
+	// 起的进程杀掉并报"已在运行"，绝不静默双跑。baseline 仍必须在 Start 前
+	// 取：进程起来后、取快照前它就可能已经监听，那个端口于是落在 baseline 里，
+	// 差集永远认不出它（本机实测：子进程 60ms 内绑定完成）。
+	// 一次性构建（package / build / jib）没有"就绪"这回事：端口快照和就绪探测都
+	// 不该为它跑，进程退出就是结论（退出码 0 = 成功，非 0 = failed）。
+	m.mu.Unlock()
+	var baseline map[int]int
+	if !cfg.Build {
+		baseline = netx.SnapshotPorts()
+	}
 	if err := cmd.Start(); err != nil {
 		lg.Append(true, "启动失败: "+err.Error())
 		lg.Close()
-		m.mu.Unlock()
 		return nil, fmt.Errorf("启动 %s 失败: %w", name, err)
 	}
 	r.cmd = cmd
@@ -268,6 +285,15 @@ func (m *Manager) Start(spec StartSpec) (*Run, error) {
 	// 隔得久了 PID 可能被系统发给别的进程。
 	if id, ok := netx.ProcIdent(r.PID); ok {
 		r.PidCreated = id
+	}
+	m.mu.Lock()
+	if other, ok := m.active[p.ID]; ok && other != r && other.State.Active() {
+		// 锁外窗口内另一个 Start 先登记了：本次启动作废（进程已起，只能杀掉）。
+		_ = netx.KillTree(r.PID, true)
+		lg.Append(true, "启动竞态：另一实例已登记，杀掉本次进程")
+		lg.Close()
+		m.mu.Unlock()
+		return nil, fmt.Errorf("项目 %s 已在运行（%s，pid %d，端口 %d）", p.Name, other.State, other.PID, other.Port)
 	}
 	m.active[p.ID] = r
 	m.recordLocked(r)
@@ -287,8 +313,10 @@ func (m *Manager) Start(spec StartSpec) (*Run, error) {
 		}
 		m.finish(r, code, err)
 	}()
-	go m.watchReady(r, cfg, baseline)
 	go m.flushLoop(r, lg)
+	if !cfg.Build {
+		go m.watchReady(r, cfg, baseline)
+	}
 	return r.Clone(), nil
 }
 
@@ -490,6 +518,7 @@ func (m *Manager) finish(r *Run, code int, err error) {
 		r.log = nil
 	}
 	close(r.doneCh)
+	removed := r.removed // 锁内捕获：Remove 可能刚把项目注销
 	r.mu.Unlock()
 
 	m.mu.Lock()
@@ -497,6 +526,9 @@ func (m *Manager) finish(r *Run, code int, err error) {
 		delete(m.active, r.ProjectID)
 	}
 	m.mu.Unlock()
+	if removed {
+		return // 项目已 Remove：不再写 meta，否则收尾会复活被删的记录
+	}
 	m.writeMeta(r)
 }
 
@@ -697,29 +729,42 @@ func (m *Manager) Restart(spec StartSpec) (*Run, error) {
 }
 
 func (m *Manager) Remove(projectID string) {
+	// 两段化（与 Reclaim/Start 同一纪律）：taskkill 是系统调用，不能抱着 m.mu
+	// 做——Remove 期间的 Get/List/Start 全会在锁上排队。锁内只摘除记账；
+	// 强杀在锁外、凭锁内快照的 PID+创建时间做身份核对。
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var (
+		pid       int
+		born      uint64
+		hadActive bool
+	)
 	if r, ok := m.active[projectID]; ok && r.State.Active() {
 		r.mu.Lock()
 		r.Stopped = true
-		pid, born := r.PID, r.PidCreated
+		r.removed = true // finish 不得再写 meta（见 Run.removed 注释）
+		pid, born = r.PID, r.PidCreated
 		r.mu.Unlock()
-		// The same discipline stopRun follows: the PID may have been reused
-		// (Reclaim took over an orphan and the original died), and taskkill
-		// on a stranger is exactly what the identity checks exist to prevent.
-		if netx.PidSame(pid, born) {
-			_ = netx.KillTree(pid, true)
-		}
+		hadActive = true
 		delete(m.active, projectID)
 	}
 	delete(m.history, projectID)
-	// The .meta.json files must go with the registry entries: Reclaim globs
-	// RunsDir after a daemon restart and re-pushes every meta into history,
-	// so a removed project's runs would come back to life.
+	var metas []string
 	if m.opt.RunsDir != "" {
-		for _, path := range globMetas(m.opt.RunsDir, sanitize(projectID)) {
-			_ = os.Remove(path)
-		}
+		// The .meta.json files must go with the registry entries: Reclaim globs
+		// RunsDir after a daemon restart and re-pushes every meta into history,
+		// so a removed project's runs would come back to life.
+		metas = globMetas(m.opt.RunsDir, sanitize(projectID))
+	}
+	m.mu.Unlock()
+
+	if hadActive && netx.PidSame(pid, born) {
+		// The same discipline stopRun follows: the PID may have been reused
+		// (Reclaim took over an orphan and the original died), and taskkill
+		// on a stranger is exactly what the identity checks exist to prevent.
+		_ = netx.KillTree(pid, true)
+	}
+	for _, path := range metas {
+		_ = os.Remove(path)
 	}
 }
 
@@ -735,10 +780,19 @@ func globMetas(runsDir, projectID string) []string {
 // Prune 把"记录里还在跑、实际进程对象已不在"的运行标成 zombie。
 // 要连续两轮都查不到才动手：被强杀的进程对象会滞后一小会儿才消失，
 // 一轮负样本可能只是撞在它的收尾上。
+//
+// PidSame 是系统调用（开进程句柄），不能抱着 r.mu 做（:648 的同一条规则）：
+// 两段化——锁内快照 (pid, born, misses)，锁外核对，锁内落账。reapLoop 每
+// 5 秒对全部 active run 跑一遍，锁内做就是周期性地抱锁等内核。
 func (m *Manager) Prune() int {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
+	type probe struct {
+		r      *Run
+		pid    int
+		born   uint64
+		misses int
+	}
+	var probes []probe
 	for _, r := range m.active {
 		if !r.State.Active() {
 			continue
@@ -747,21 +801,29 @@ func (m *Manager) Prune() int {
 			continue
 		}
 		r.mu.Lock()
-		if netx.PidSame(r.PID, r.PidCreated) {
-			r.misses = 0
-			r.mu.Unlock()
-			continue
-		}
-		r.misses++
-		if r.misses < 2 {
-			r.mu.Unlock()
-			continue
-		}
-		r.State = StateZombie
-		r.Reason = "进程已不存在（可能由外部结束），runlite 无法确认其退出码"
-		r.EndedAt = time.Now()
+		probes = append(probes, probe{r: r, pid: r.PID, born: r.PidCreated, misses: r.misses})
 		r.mu.Unlock()
-		n++
+	}
+	m.mu.Unlock()
+
+	n := 0
+	for _, p := range probes {
+		alive := netx.PidSame(p.pid, p.born)
+		p.r.mu.Lock()
+		if alive {
+			p.r.misses = 0
+		} else {
+			p.r.misses = p.misses + 1
+			if p.r.misses < 2 {
+				p.r.mu.Unlock()
+				continue
+			}
+			p.r.State = StateZombie
+			p.r.Reason = "进程已不存在（可能由外部结束），runlite 无法确认其退出码"
+			p.r.EndedAt = time.Now()
+			n++
+		}
+		p.r.mu.Unlock()
 	}
 	return n
 }
@@ -1018,8 +1080,6 @@ func buildArgv(kind project.Kind, cfg *project.LaunchConfig, dir string, extra [
 		name, args = gradleLauncher(dir), nil
 	case project.KindJar:
 		name, args = "java", nil
-	case project.KindNode:
-		name, args = nodeLauncher(dir, task), nil
 	case project.KindExec:
 		parts := splitArgs(task)
 		if len(parts) == 0 {
@@ -1034,7 +1094,7 @@ func buildArgv(kind project.Kind, cfg *project.LaunchConfig, dir string, extra [
 	default:
 		return "", nil, fmt.Errorf("未知项目类型 %s", kind)
 	}
-	// 结构化类型（maven/gradle/jar/node）：cfg.Args 是工具选项，放在任务词之前，
+	// 结构化类型（maven/gradle/jar）：cfg.Args 是工具选项，放在任务词之前，
 	// 与 detect 生成的 label（如 "mvn -pl <模块> spring-boot:run"）一致。
 	// 之前只取 task 忽略 Args，多模块 reactor 的 -pl 被丢掉，spring-boot:run
 	// 会跑去根 pom 找 main class 而失败——本机 lgsy-app 实测就是这个错。
@@ -1068,8 +1128,8 @@ func singleJVM(kind project.Kind, cfg *project.LaunchConfig, task string) bool {
 	return cfg.SingleJVM == nil || *cfg.SingleJVM
 }
 
-// injectProfile：Maven/Gradle 走插件参数，jar/exec 走 Spring 命令行参数，
-// Node 没有统一约定，改用 NODE_ENV。
+// injectProfile：Maven/Gradle 走插件参数，jar/exec 走 Spring 命令行参数。
+// 这个编辑器只做 Spring Boot，所以统一用 spring.profiles.active，没有别的约定。
 func injectProfile(kind project.Kind, cfg *project.LaunchConfig, args []string) []string {
 	switch kind {
 	case project.KindMaven:
@@ -1091,28 +1151,6 @@ func gradleLauncher(dir string) string {
 		return filepath.Join(dir, "gradlew")
 	}
 	return "gradle"
-}
-
-// nodeLauncher 按 lockfile 选包管理器；"node index.js" 这类 task 不加前缀。
-func nodeLauncher(dir, task string) string {
-	if !strings.HasPrefix(task, "run ") {
-		return "node"
-	}
-	switch {
-	case fileExists(dir, "pnpm-lock.yaml"):
-		return "pnpm"
-	case fileExists(dir, "yarn.lock"):
-		return "yarn"
-	case fileExists(dir, "bun.lockb"), fileExists(dir, "bun.lock"):
-		return "bun"
-	default:
-		return "npm"
-	}
-}
-
-func fileExists(dir, name string) bool {
-	st, err := os.Stat(filepath.Join(dir, name))
-	return err == nil && !st.IsDir()
 }
 
 func splitArgs(s string) []string {
@@ -1152,9 +1190,6 @@ func buildEnv(kind project.Kind, cfg *project.LaunchConfig, rep *env.Report) []s
 			e = setEnv(e, k, v)
 		}
 	}
-	if cfg.Profile != "" && kind == project.KindNode {
-		e = setEnv(e, "NODE_ENV", cfg.Profile)
-	}
 	jdk := cfg.JdkPath
 	if jdk == "" && rep != nil {
 		jdk = rep.JavaHome()
@@ -1169,11 +1204,8 @@ func buildEnv(kind project.Kind, cfg *project.LaunchConfig, rep *env.Report) []s
 	}
 	// 中文 Windows 上 JVM 往管道里写的是 GBK，runlite 按 UTF-8 存盘/渲染就会花屏
 	// （javac 的中文报错首当其冲）。输出既然一定进管道，就显式要求 UTF-8。
-	// exec 类项目常常就是一条 java 命令，所以只排除 Node；非 JVM 工具会无视这个变量。
-	if kind != project.KindNode {
-		e = setEnv(e, "JAVA_TOOL_OPTIONS",
-			"-Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8")
-	}
+	e = setEnv(e, "JAVA_TOOL_OPTIONS",
+		"-Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8")
 	return e
 }
 
@@ -1206,13 +1238,8 @@ func valueEnv(env []string, k string) string {
 
 func envSummary(env []string, kind project.Kind) []string {
 	var out []string
-	if kind != project.KindNode {
-		if j := valueEnv(env, "JAVA_HOME"); j != "" {
-			out = append(out, "JAVA_HOME="+j)
-		}
-	}
-	if p := valueEnv(env, "NODE_ENV"); p != "" {
-		out = append(out, "NODE_ENV="+p)
+	if j := valueEnv(env, "JAVA_HOME"); j != "" {
+		out = append(out, "JAVA_HOME="+j)
 	}
 	if len(out) == 0 {
 		out = append(out, "使用系统默认环境")

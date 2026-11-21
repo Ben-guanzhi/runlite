@@ -72,27 +72,6 @@ func TestBuildArgvPerKind(t *testing.T) {
 			want: []string{"gradle", "bootRun"},
 		},
 		{
-			name: "node run dev 用 npm",
-			kind: project.KindNode,
-			cfg:  project.LaunchConfig{ID: "c", Task: "run dev"},
-			dir:  fixture("empty"),
-			want: []string{"npm", "run", "dev"},
-		},
-		{
-			name: "node pnpm lockfile 决定包管理器",
-			kind: project.KindNode,
-			cfg:  project.LaunchConfig{ID: "c", Task: "run dev"},
-			dir:  fixture("pnpm-project"),
-			want: []string{"pnpm", "run", "dev"},
-		},
-		{
-			name: "node 直接跑文件不加包管理器",
-			kind: project.KindNode,
-			cfg:  project.LaunchConfig{ID: "c", Task: "server.js"},
-			dir:  fixture("empty"),
-			want: []string{"node", "server.js"},
-		},
-		{
 			name: "exec 保留引号分组",
 			kind: project.KindExec,
 			cfg:  project.LaunchConfig{ID: "c", Task: `java -cp "lib a.jar" Main`},
@@ -478,6 +457,61 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	}
 	if got := truncate("  hello\nworld  ", 5); got != "hello…" {
 		t.Errorf("truncate = %q", got)
+	}
+}
+
+// TestRemovePreventsMetaResurrection 回归测试: Remove 异步 kill 进程后，
+// 进程退出收尾（finish）不得把刚删掉的 meta 写回来——否则 daemon 重启时
+// Reclaim globs RunsDir 又把它推回 history，移除项目的运行记录"复活"。
+func TestRemovePreventsMetaResurrection(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{RunsDir: dir})
+	defer m.Close()
+
+	r := &Run{
+		RunInfo: RunInfo{
+			ID: "run1", ProjectID: "proj1", Name: "proj1", State: StateRunning,
+			StartedAt: time.Now(),
+		},
+		doneCh: make(chan struct{}),
+	}
+	m.active["proj1"] = r
+
+	metaPath := filepath.Join(dir, sanitize("proj1")+"-run1.meta.json")
+	if err := os.WriteFile(metaPath, mustJSON(r), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove 删除 meta 文件
+	m.Remove("proj1")
+	if _, err := os.Stat(metaPath); !os.IsNotExist(err) {
+		t.Fatal("Remove 后 meta 文件应被删除，但仍存在")
+	}
+
+	// 进程退出 → finish。不得为已 Remove 的项目写回 meta。
+	m.finish(r, 0, nil)
+	if _, err := os.Stat(metaPath); !os.IsNotExist(err) {
+		t.Fatal("finish 不应为已 Remove 的项目写回 meta（Reclaim 会复活运行记录）")
+	}
+}
+
+// TestRemoveWithoutActiveDoesNotDeleteOtherMetas 回归测试: Remove 一个不在
+// active 的项目时，不得误删同前缀其他项目的 meta（glob 匹配按 sanitize(id)
+// 前缀，sanitize 边界要可靠）。
+func TestRemoveWithoutActiveDoesNotDeleteOtherMetas(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{RunsDir: dir})
+	defer m.Close()
+
+	// 另一个项目的 meta（不在 active，不该被删）
+	otherMeta := filepath.Join(dir, "other-run1.meta.json")
+	if err := os.WriteFile(otherMeta, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m.Remove("proj1") // proj1 不在 active，不应影响 other
+	if _, err := os.Stat(otherMeta); err != nil {
+		t.Fatal("Remove 不应删除其他项目的 meta")
 	}
 }
 

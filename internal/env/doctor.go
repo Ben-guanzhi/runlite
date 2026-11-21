@@ -30,6 +30,7 @@ type Report struct {
 	Tools     []Tool    `json:"tools"`
 	Warnings  []string  `json:"warnings,omitempty"`
 	CheckedAt time.Time `json:"checkedAt"`
+	JDKs      []JDK     `json:"jdks,omitempty"`
 	overrides map[string]string
 }
 
@@ -64,6 +65,16 @@ func (r *Report) String() string {
 	}
 	for _, w := range r.Warnings {
 		fmt.Fprintf(&b, "  ! %s\n", w)
+	}
+	if len(r.JDKs) > 0 {
+		fmt.Fprintf(&b, "已安装 JDK:\n")
+		for _, j := range r.JDKs {
+			cur := ""
+			if j.IsCurrent {
+				cur = " (默认)"
+			}
+			fmt.Fprintf(&b, "  %-8s %-20s %s%s\n", "v"+fmt.Sprintf("%d", j.Version), j.Vendor, j.Home, cur)
+		}
 	}
 	return b.String()
 }
@@ -124,6 +135,8 @@ func Detect(overrides map[string]string) *Report {
 	}
 	wg.Wait()
 	sort.SliceStable(r.Tools, func(i, j int) bool { return order(r.Tools[i].Name) < order(r.Tools[j].Name) })
+
+	r.JDKs = JDKs()
 
 	if java, ok := r.Tool("java"); !ok || !java.OK() {
 		r.Warnings = append(r.Warnings, `未找到 java：Java/Spring Boot 项目无法启动，可在 settings.json 里写 "toolPaths": {"java": ...}`)
