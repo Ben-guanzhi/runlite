@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"runlite/internal/api"
 	"runlite/internal/config"
 	"runlite/internal/daemon"
+	"runlite/internal/effects"
 	"runlite/internal/logs"
 	"runlite/internal/proc"
 	"runlite/internal/service"
@@ -86,12 +88,41 @@ type Model struct {
 	helpVisible bool
 	// rightTab: 0 日志 1 配置 2 高级
 	rightTab int
-	keys     keyMap
+	// effFilterInput 是效果页的路径过滤输入框。它的文本是路径前缀（如 "src/"），
+	// 随 m.effFilter 应用；为空表示不过滤。
+	effFilterInput textinput.Model
+	keys           keyMap
 
 	// Tunables loaded from ~/.runlite/tui_config.json
 	logPoll     time.Duration
 	projPoll    time.Duration
 	defaultPort int
+
+	// effects 是当前选中项目的效果栈视图（效果 + 重做栈）。
+	// 与 GUI 的"撤回/重做"同源：都走 daemon 的 /effects /revert /redo。
+	effects *api.EffectsResponse
+	// effCursor 是效果栈（m.effects.Effects，最近在前）里的选中行，0 = 最近一条。
+	// 只在效果标签页用 j/k 移动、enter 乱序撤回；重做栈不可乱序重做，故不参与选择。
+	effCursor int
+	// effSel 是效果栈里被勾选的 Seq 集合。勾选后按 enter 批量撤回（按 Seq 降序，
+	// 尽量贴近 LIFO）；没勾选时 enter 退回"撤选中行"。栈刷新后清空，避免挂着
+	// 已不存在的编号继续生效。
+	effSel map[int64]struct{}
+	// effFilter 是效果栈的路径前缀过滤（如 "src/"）；空 = 不过滤。
+	// 与服务端 /effects?path= 同一条语义，前端不重复实现过滤逻辑。
+	effFilter string
+	// effFiltering 表示正在输入过滤词（f 进入，enter 应用，esc 清除）。
+	effFiltering bool
+	// effPending 是"待确认的强制撤回"：乱序/批量撤回被服务端以冲突拒绝（409）时
+	// 记下要撤的编号；用户再按一次 enter 就带 force 重试。选中行/勾选/项目一变就
+	// 清掉，避免"确认了半天前的一次撤回"。
+	effPending *pendingRevert
+}
+
+// pendingRevert 记录一次待确认的强制撤回。
+type pendingRevert struct {
+	key  string
+	seqs []int64
 }
 
 // State-driven color palette
@@ -141,6 +172,7 @@ func NewModel() *Model {
 	}
 	m.initInputs()
 	m.setupList()
+	m.effFilterInput = newTextInput("路径前缀，如 src/（enter 应用 / esc 清除）", 128, 40)
 	m.statusBar = helpHint()
 	return m
 }
@@ -428,6 +460,27 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	kp := msg.String()
 
+	// 效果页路径过滤输入态：f 进入后所有键都进输入框（包括 s/r/z 这些全局键），
+	// enter 应用、esc 清除。过滤词走服务端 ?path=，输入框只负责收集文本——
+	// 前端不实现第二套过滤逻辑。必须放在主 switch 之前，否则 s（stop）/r（restart）
+	// 等键会被全局快捷键先吃掉。
+	if m.rightTab == tabEffects && m.effFiltering {
+		switch msg.String() {
+		case "enter":
+			m.effFilter = strings.TrimSpace(m.effFilterInput.Value())
+			m.effFiltering = false
+			return m, m.fetchEffectsCmd()
+		case "esc":
+			m.effFilter = ""
+			m.effFilterInput.SetValue("")
+			m.effFiltering = false
+			return m, m.fetchEffectsCmd()
+		}
+		var cmd tea.Cmd
+		m.effFilterInput, cmd = m.effFilterInput.Update(msg)
+		return m, cmd
+	}
+
 	// While typing a search filter, all keys belong to the list widget.
 	// Use SettingFilter() (filterState == Filtering), not FilterInput.Focused():
 	// bubbles keeps the input focused after esc, which would swallow keys.
@@ -455,12 +508,43 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.helpVisible = true
 		return m, nil
 	case m.keys.is("cycleTabs", kp):
-		m.rightTab = (m.rightTab + 1) % 3
+		m.rightTab = (m.rightTab + 1) % len(tabNames)
+		// Landing on the effects tab is worth a fresh fetch: the stacks change
+		// whenever the GUI or CLI edits a file, and a stale list would invite a
+		// revert that the daemon then rejects.
+		if m.rightTab == tabEffects {
+			return m, m.fetchEffectsCmd()
+		}
 		return m, nil
 	case m.keys.is("batchStart", kp):
 		return m, m.batchOp(true)
 	case m.keys.is("batchStop", kp):
 		return m, m.batchOp(false)
+	case m.keys.is("undo", kp):
+		return m, m.undoEffect()
+	case m.keys.is("redo", kp):
+		return m, m.redoEffect()
+	}
+
+	// 效果标签页的乱序撤回与批量勾选：j/k 移动选中行，x 勾选，X 全选，
+	// enter 在有勾选时批量撤回、无勾选时撤选中行。
+	// 加 rightTab 条件是让这些键在其它标签页继续走列表/列表默认键位。
+	if m.rightTab == tabEffects {
+		switch {
+		case m.keys.is("effDown", kp):
+			return m, m.moveEffectCursor(1)
+		case m.keys.is("effUp", kp):
+			return m, m.moveEffectCursor(-1)
+		case m.keys.is("effFilter", kp):
+			m.effFiltering = true
+			return m, m.effFilterInput.Focus()
+		case m.keys.is("effToggle", kp):
+			return m, m.toggleEffectAtCursor()
+		case m.keys.is("effSelectAll", kp):
+			return m, m.toggleSelectAll()
+		case m.keys.is("effRevert", kp):
+			return m, m.revertEffects()
+		}
 	}
 
 	return m.forwardToList(msg)
@@ -475,6 +559,7 @@ func (m *Model) forwardToList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.selID = it.ID
 		m.logLines = nil
 		m.logCursor = 0
+		m.effPending = nil // 换项目后，上个项目的待确认撤回没有意义
 	}
 	return m, cmd
 }
@@ -513,6 +598,29 @@ func (m *Model) handleMsg(msg Msg) (tea.Model, tea.Cmd) {
 	if msg.note != "" {
 		m.actionMsg = msg.note
 	}
+	if msg.conflictKey != "" {
+		// 服务端 409：记下待确认的强制撤回，提示用户再按一次 enter。
+		m.effPending = &pendingRevert{key: msg.conflictKey, seqs: msg.conflictSeqs}
+	}
+	if msg.eff != nil {
+		m.effects = msg.eff
+		// 选中行夹回合法范围：效果栈可能被撤回/新写入变长变短，
+		// 不让光标悬在已不存在的那一行上。
+		n := len(m.effects.Effects) - 1
+		if m.effCursor > n {
+			m.effCursor = n
+		}
+		if m.effCursor < 0 {
+			m.effCursor = 0
+		}
+		// 勾选也要跟着栈收敛：勾了 #5 后 #5 被撤回，再拉栈不能留着 #5 让
+		// 下一次 enter 对着已不存在的编号发请求。
+		for seq := range m.effSel {
+			if !m.hasEffectSeq(seq) {
+				delete(m.effSel, seq)
+			}
+		}
+	}
 	if msg.err != nil && contains(msg.err.Error(), "unavailable") {
 		m.disconnected = true
 		m.statusBar = disconnectMsg()
@@ -546,12 +654,26 @@ func (m *Model) handleMsg(msg Msg) (tea.Model, tea.Cmd) {
 				m.list.Select(idx)
 			} else {
 				m.list.Select(0)
+				if m.selID != items[0].(ProjectItem).ID {
+					// 项目变了：效果栈与勾选都是上一个项目的，清掉，等本次
+					// 拉取覆盖；留着会让 enter 对着别的项目编号发请求。
+					m.effSel = map[int64]struct{}{}
+				}
 				m.selID = items[0].(ProjectItem).ID
 			}
 		}
 
 		m.statusBar = connectedStatus(len(msg.projs))
 		m.disconnected = false
+
+		// The project list refreshes on its own tick; while the effects tab is
+		// open, ride that tick so the stacks stay current without a second
+		// timer. (A dedicated effects timer would just add a second request.)
+		// Gate on a live client + selection: a disconnected TUI would otherwise
+		// re-issue the "not connected" note on every tick and spam the banner.
+		if m.rightTab == tabEffects && m.client != nil && m.selID != "" {
+			return m, m.fetchEffectsCmd()
+		}
 	}
 
 	if msg.lines != nil && len(msg.lines) > 0 {
@@ -578,7 +700,10 @@ func (m *Model) summaryView() string {
 	return fmt.Sprintf("%s  %s  %s\n目录: %s\n", p.Name, p.Kind, statusColorized(p), p.Dir)
 }
 
-var tabNames = []string{"日志", "配置", "高级"}
+// tabEffects 是"效果"标签页的下标：查看撤回/重做栈并执行撤回、重做。
+const tabEffects = 3
+
+var tabNames = []string{"日志", "配置", "高级", "效果"}
 
 // tabBar renders the switchable right-panel tabs.
 func (m *Model) tabBar() string {
@@ -602,6 +727,8 @@ func (m *Model) tabContent() string {
 		return m.detailView()
 	case 2:
 		return m.advancedView()
+	case tabEffects:
+		return m.effectsView()
 	default:
 		return m.logView()
 	}
@@ -627,6 +754,429 @@ func (m *Model) advancedView() string {
 	}
 	fmt.Fprintf(&b, "日志游标: %d  缓冲行数: %d  轮询: %v\n", m.logCursor, len(m.logLines), m.logPoll)
 	return b.String()
+}
+
+// effectsShown 是效果标签页最多展示的栈条目数。daemon 的 MaxPerProject(50)
+// 是记账上限；这里取 30，够看清最近的效果，又不至于把整屏挤满。
+const effectsShown = 30
+
+// fetchEffectsCmd 拉取当前选中项目的效果栈与重做栈。client 与选中项在
+// Update 线程上快照，命令本身只做一次 HTTP 往返。有路径过滤时走
+// EffectsPath（服务端过滤，前端不做第二套过滤逻辑）。
+func (m *Model) fetchEffectsCmd() tea.Cmd {
+	c, p := m.getClientAndSelected()
+	if c == nil {
+		return func() tea.Msg { return Msg{note: "尚未连接到 daemon"} }
+	}
+	if p.ID == "" {
+		return func() tea.Msg { return Msg{note: "请先选择一个项目"} }
+	}
+	id := p.ID
+	path := m.effFilter
+	return func() tea.Msg {
+		r, err := fetchEffects(c, id, effectsShown, path)
+		if err != nil {
+			return Msg{err: err}
+		}
+		return Msg{eff: r}
+	}
+}
+
+// fetchEffects 按路径前缀拉效果栈与重做栈；path 为空时等价于不过滤。
+// 撤回/重做回调也走这里，保证操作后刷新的栈与当前过滤一致。
+func fetchEffects(c *api.Client, id string, limit int, path string) (*api.EffectsResponse, error) {
+	if path == "" {
+		return c.Effects(id, limit)
+	}
+	return c.EffectsPath(id, limit, path)
+}
+
+// undoEffect 撤回最近一次效果（LIFO），与 GUI 的"撤回"按钮走同一条 daemon 路径。
+// 撤回后重新拉一次栈：一次 revert 同时动了效果栈和重做栈，只靠响应里的
+// remaining 画不出新状态。
+func (m *Model) undoEffect() tea.Cmd {
+	c, p := m.getClientAndSelected()
+	if c == nil {
+		return func() tea.Msg { return Msg{note: "尚未连接到 daemon"} }
+	}
+	if p.ID != m.selID {
+		return func() tea.Msg { return Msg{note: "请先选择一个项目"} }
+	}
+	id := p.ID
+	path := m.effFilter
+	return func() tea.Msg {
+		r, err := c.RevertLast(id)
+		if err != nil {
+			return Msg{note: "撤回失败：" + err.Error()}
+		}
+		note := fmt.Sprintf("已撤回 #%d %s（效果栈剩 %d 条）", r.Reverted.Seq, r.Reverted.Path, r.Remaining)
+		eff, err2 := fetchEffects(c, id, effectsShown, path)
+		if err2 != nil {
+			return Msg{note: note}
+		}
+		return Msg{eff: eff, note: note}
+	}
+}
+
+// redoEffect 重做最近一次被撤回的效果，与 GUI 的"重做"按钮同源。
+func (m *Model) redoEffect() tea.Cmd {
+	c, p := m.getClientAndSelected()
+	if c == nil {
+		return func() tea.Msg { return Msg{note: "尚未连接到 daemon"} }
+	}
+	if p.ID != m.selID {
+		return func() tea.Msg { return Msg{note: "请先选择一个项目"} }
+	}
+	id := p.ID
+	path := m.effFilter
+	return func() tea.Msg {
+		r, err := c.Redo(id)
+		if err != nil {
+			return Msg{note: "重做失败：" + err.Error()}
+		}
+		note := fmt.Sprintf("已重做 #%d %s（重做栈剩 %d 条）", r.Redoed.Seq, r.Redoed.Path, r.Remaining)
+		eff, err2 := fetchEffects(c, id, effectsShown, path)
+		if err2 != nil {
+			return Msg{note: note}
+		}
+		return Msg{eff: eff, note: note}
+	}
+}
+
+// effectiveStack 是当前选中项目的效果栈（最近在前）。重做栈不可乱序重做，
+// 所以选中行只作用在效果栈上。
+func (m *Model) effectiveStack() []effects.Effect {
+	if m.effects == nil {
+		return nil
+	}
+	return m.effects.Effects
+}
+
+// hasEffectSeq 判断某条 Seq 是否还在当前效果栈里（勾选收敛时用）。
+func (m *Model) hasEffectSeq(seq int64) bool {
+	for _, e := range m.effectiveStack() {
+		if e.Seq == seq {
+			return true
+		}
+	}
+	return false
+}
+
+// moveEffectCursor 在效果栈里移动选中行，越界夹紧。纯本地状态，无命令。
+// 移动选中行意味着"待确认的强制撤回"已经作废。
+func (m *Model) moveEffectCursor(dir int) tea.Cmd {
+	n := len(m.effectiveStack())
+	if n == 0 {
+		m.actionMsg = "效果栈是空的"
+		return nil
+	}
+	m.effPending = nil
+	m.effCursor += dir
+	if m.effCursor < 0 {
+		m.effCursor = 0
+	}
+	if m.effCursor > n-1 {
+		m.effCursor = n - 1
+	}
+	return nil
+}
+
+// revertEffectAtCursor 乱序撤回选中行对应的效果，与 z 的 LIFO 互补：z 只能撤
+// 栈顶，这里可以撤任意一条。撤回后重新拉栈，选中行夹回合法范围。
+// force=true 时跳过服务端的冲突检查（用户已二次确认）。
+func (m *Model) revertEffectAtCursor(force bool) tea.Cmd {
+	c, p := m.getClientAndSelected()
+	if c == nil {
+		return func() tea.Msg { return Msg{note: "尚未连接到 daemon"} }
+	}
+	if p.ID != m.selID {
+		return func() tea.Msg { return Msg{note: "请先选择一个项目"} }
+	}
+	es := m.effectiveStack()
+	if len(es) == 0 {
+		return func() tea.Msg { return Msg{note: "效果栈是空的"} }
+	}
+	if m.effCursor < 0 || m.effCursor >= len(es) {
+		return func() tea.Msg { return Msg{note: "先按 j/k 选中一条效果"} }
+	}
+	seq := es[m.effCursor].Seq
+	id := p.ID
+	path := m.effFilter
+	return func() tea.Msg {
+		r, err := c.RevertForce(id, seq, force)
+		if err != nil {
+			if msg, ok := conflictMsg(err, id, []int64{seq}); ok {
+				return msg
+			}
+			return Msg{note: "撤回失败：" + err.Error()}
+		}
+		note := fmt.Sprintf("已乱序撤回 #%d %s（效果栈剩 %d 条）", r.Reverted.Seq, r.Reverted.Path, r.Remaining)
+		eff, err2 := fetchEffects(c, id, effectsShown, path)
+		if err2 != nil {
+			return Msg{note: note}
+		}
+		return Msg{eff: eff, note: note}
+	}
+}
+
+// conflictMsg 把服务端的 409 冲突错误转成"待确认强制撤回"消息：记下要撤的编号，
+// 提示用户再按一次 enter。其它错误不匹配，返回 false。
+func conflictMsg(err error, id string, seqs []int64) (Msg, bool) {
+	var he *api.HTTPError
+	if !errors.As(err, &he) || (!he.IsCode(api.CodeConflict) && he.StatusCode != http.StatusConflict) {
+		return Msg{}, false
+	}
+	return Msg{
+		conflictKey:  id,
+		conflictSeqs: seqs,
+		note:         "⚠ " + he.Message + "；再按一次 enter 强制撤回",
+	}, true
+}
+
+// toggleEffectAtCursor 勾选/取消当前选中行。勾选是批量撤回的入口：先 x 勾几条，
+// 再按 enter 一起撤。
+func (m *Model) toggleEffectAtCursor() tea.Cmd {
+	es := m.effectiveStack()
+	if len(es) == 0 {
+		m.actionMsg = "效果栈是空的"
+		return nil
+	}
+	if m.effCursor < 0 || m.effCursor >= len(es) {
+		m.actionMsg = "先按 j/k 选中一条效果"
+		return nil
+	}
+	m.effPending = nil
+	seq := es[m.effCursor].Seq
+	if m.effSel == nil {
+		m.effSel = map[int64]struct{}{}
+	}
+	if _, ok := m.effSel[seq]; ok {
+		delete(m.effSel, seq)
+	} else {
+		m.effSel[seq] = struct{}{}
+	}
+	m.actionMsg = fmt.Sprintf("已勾选 #%d %s（共 %d 条待撤回）", seq, es[m.effCursor].Path, len(m.effSel))
+	return nil
+}
+
+// toggleSelectAll 在效果栈全选与全不选之间切换。X 是"把整个栈都撤了"的快捷入口。
+func (m *Model) toggleSelectAll() tea.Cmd {
+	es := m.effectiveStack()
+	if len(es) == 0 {
+		m.actionMsg = "效果栈是空的"
+		return nil
+	}
+	m.effPending = nil
+	if len(m.effSel) == len(es) {
+		m.effSel = map[int64]struct{}{}
+		m.actionMsg = "已清空勾选"
+		return nil
+	}
+	m.effSel = make(map[int64]struct{}, len(es))
+	for _, e := range es {
+		m.effSel[e.Seq] = struct{}{}
+	}
+	m.actionMsg = fmt.Sprintf("已全选 %d 条效果", len(es))
+	return nil
+}
+
+// revertEffects 是效果页的撤回总入口：有勾选就批量撤回，没有就退回"撤选中行"。
+// 把两种语义放在同一个键上，用户不必记两个键；批量结果同样回读效果栈。
+//
+// 待确认的强制撤回：如果 effPending 正好对应当前的选择，这次就带 force 重试，
+// 且**只重试 pending 里剩下的那些**（前几条已经真的撤掉了，重跑整批会对着不存在
+// 的编号报错）。对不上就清掉 pending，按普通撤回走——服务端会再次拒绝并重新提示，
+// 不会静默放行。
+func (m *Model) revertEffects() tea.Cmd {
+	if m.effPending != nil {
+		if m.effPending.key == m.selID && m.pendingMatchesCurrent() {
+			seqs := m.effPending.seqs
+			m.effPending = nil
+			// 单行撤回的二次确认仍走单行路径，保持"已乱序撤回 #N"的措辞一致。
+			if len(m.effSel) == 0 && len(seqs) == 1 {
+				return m.revertEffectAtCursor(true)
+			}
+			return m.revertSeqs(seqs, true)
+		}
+		m.effPending = nil
+	}
+	if len(m.effSel) > 0 {
+		return m.revertSeqs(sortedSeqsDesc(m.effSel), false)
+	}
+	return m.revertEffectAtCursor(false)
+}
+
+// pendingMatchesCurrent 判断待确认的撤回是否还对应当前的选择（勾选集合或选中行）。
+// 对不上说明用户改过主意，pending 作废。
+func (m *Model) pendingMatchesCurrent() bool {
+	want := m.effPending.seqs
+	if len(m.effSel) > 0 {
+		// 勾选集合可能比 pending 大（pending 是"剩下没撤的"子集），所以只要
+		// pending 的每条都还在勾选里就算对应。
+		for _, s := range want {
+			if _, ok := m.effSel[s]; !ok {
+				return false
+			}
+		}
+		return len(want) > 0
+	}
+	if m.effCursor >= 0 && m.effCursor < len(m.effectiveStack()) {
+		return len(want) == 1 && want[0] == m.effectiveStack()[m.effCursor].Seq
+	}
+	return false
+}
+
+// revertSeqs 逐条撤回 seqs（调用方保证降序），force 透传。任一条失败即停并报告
+// 已撤到哪；撞冲突时把 seqs[i:]（剩下没撤的）记入待确认，供二次确认重试。
+func (m *Model) revertSeqs(seqs []int64, force bool) tea.Cmd {
+	c, p := m.getClientAndSelected()
+	if c == nil {
+		return func() tea.Msg { return Msg{note: "尚未连接到 daemon"} }
+	}
+	if p.ID != m.selID {
+		return func() tea.Msg { return Msg{note: "请先选择一个项目"} }
+	}
+	id := p.ID
+	path := m.effFilter
+	return func() tea.Msg {
+		var undone []int64
+		for i, seq := range seqs {
+			r, err := c.RevertForce(id, seq, force)
+			if err != nil {
+				// 批量里任一条撞冲突就整体停下并提示——半撤状态比拒绝更糟。
+				// 待确认的强制撤回只带**剩下没撤的**：前 i 条已经真的撤掉了，
+				// 重试时再带上它们会对着不存在的编号报错。
+				if msg, ok := conflictMsg(err, id, seqs[i:]); ok {
+					return msg
+				}
+				return Msg{note: fmt.Sprintf("批量撤回在第 %d 条后停止：%v（已撤 %d 条）", seq, err, len(undone))}
+			}
+			undone = append(undone, r.Reverted.Seq)
+		}
+		eff, err := fetchEffects(c, id, effectsShown, path)
+		if err != nil {
+			return Msg{note: fmt.Sprintf("已批量撤回 %d 条：%v", len(undone), undone)}
+		}
+		// 注意：这里不能顺手清 m.effSel —— Cmd 闭包可能与 View 并发执行，Model
+		// 状态只能在 handleMsg 里改。被撤掉的勾选会在 msg.eff 的栈收敛里自动消失。
+		return Msg{
+			eff:  eff,
+			note: fmt.Sprintf("已批量撤回 %d 条：%v（效果栈剩 %d 条）", len(undone), undone, len(eff.Effects)),
+		}
+	}
+}
+
+// sortedSeqsDesc 把勾选集合按 Seq 降序排列（最近写入的先撤）。
+func sortedSeqsDesc(sel map[int64]struct{}) []int64 {
+	seqs := make([]int64, 0, len(sel))
+	for s := range sel {
+		seqs = append(seqs, s)
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] > seqs[j] })
+	return seqs
+}
+
+// effectsView 渲染效果栈与重做栈。两栈都按"最近在前"展示：效果栈由 daemon
+// 的 Recent 按 Seq 倒序给出，重做栈按撤回次序（也就是 PopRedo 的弹序）。
+func (m *Model) effectsView() string {
+	c, p := m.getClientAndSelected()
+	if c == nil {
+		return "(尚未连接到 daemon)"
+	}
+	if p.ID == "" {
+		return "(请先选择一个项目)"
+	}
+	var b strings.Builder
+	if m.effFiltering {
+		// 过滤输入态：只显示输入框，不显示栈（输入时看到旧栈会分心，
+		// 且空格会触发列表的空格键——输入态下栈区让位给输入框）。
+		b.WriteString(m.effFilterInput.View())
+		b.WriteString("\n\n" + styleIdle.Render("enter 应用   esc 清除"))
+		return b.String()
+	}
+	if m.effFilter != "" {
+		b.WriteString(styleIdle.Render("当前过滤: "+m.effFilter) + "\n")
+	}
+	if m.effPending != nil {
+		b.WriteString(styleFailed.Render(fmt.Sprintf("⚠ 待确认强制撤回：%v（会覆盖后写的同路径）", m.effPending.seqs)) + "\n" +
+			styleIdle.Render("再按一次 enter 强制撤回；j/k/x 取消") + "\n")
+	}
+	if m.effects == nil {
+		b.WriteString("(按 t 切到此页会自动刷新)\n")
+	} else {
+		// 效果栈始终画勾选列：没勾选时是 [ ]，让用户知道这里可以勾。
+		sel := m.effSel
+		if sel == nil {
+			sel = map[int64]struct{}{}
+		}
+		conflicts := m.effects.Conflicts
+		if conflicts == nil {
+			conflicts = map[int64][]effects.Conflict{}
+		}
+		writeEffectStack(&b, "效果栈（最近在前）", m.effectiveStack(), m.effCursor, sel, conflicts)
+		writeEffectStack(&b, "重做栈（最近撤回在前）", m.effects.Redo, -1, nil, nil)
+		if m.effFilter != "" && len(m.effectiveStack()) == 0 && len(m.effects.Redo) == 0 {
+			b.WriteString(styleIdle.Render("(路径前缀 "+m.effFilter+" 下没有效果)") + "\n")
+		}
+		// 选中行有冲突时把具体后果写出来：⚠ 只是提醒，用户要知道会顶掉谁。
+		if m.effCursor >= 0 && m.effCursor < len(m.effectiveStack()) {
+			for _, cf := range conflicts[m.effectiveStack()[m.effCursor].Seq] {
+				b.WriteString(styleIdle.Render("⚠ 撤这条会覆盖 "+cf.Target.Path+"（"+cf.Reason+"）") + "\n")
+			}
+		}
+	}
+	b.WriteString("\n" + styleIdle.Render("z 撤回最近一次    y 重做最近一次    t 切换标签页"))
+	b.WriteString("\n" + styleIdle.Render("乱序撤回：j/k 选中效果栈的一条，enter 撤掉它；⚠ 表示会顶掉后写的同路径"))
+	b.WriteString("\n" + styleIdle.Render("会顶掉后写时先被拒：再按一次 enter 强制，或先撤更新的那条"))
+	b.WriteString("\n" + styleIdle.Render("批量撤回：x 勾选 / X 全选，enter 撤掉勾选的多条"))
+	b.WriteString("\n" + styleIdle.Render("路径过滤：f 输入前缀（如 src/），enter 应用，esc 清除"))
+	return b.String()
+}
+
+// writeEffectStack 渲染一个效果栈；空栈给出明确的占位而不是一片空白，
+// 否则用户会以为"没有效果"和"还没加载"是同一件事。cursor >= 0 时给选中行
+// 加标记，-1 表示这个栈不可选（重做栈只能顺序弹，不能乱序重做）。sel 非空时
+// 勾选行带 [x]，这是批量撤回的视觉入口。conflicts 非空时，乱序撤回会顶掉后写的
+// 行带 ⚠ 标记——把"乱序撤回不保证精确"从文档提醒变成撤回前就能看到的警告。
+func writeEffectStack(b *strings.Builder, title string, es []effects.Effect, cursor int, sel map[int64]struct{}, conflicts map[int64][]effects.Conflict) {
+	if len(es) == 0 {
+		fmt.Fprintf(b, "%s: (空)\n", title)
+		return
+	}
+	fmt.Fprintf(b, "%s:\n", title)
+	for i, e := range es {
+		mark := "  "
+		if cursor >= 0 && i == cursor {
+			mark = "> "
+		}
+		box := "  "
+		if sel != nil {
+			if _, ok := sel[e.Seq]; ok {
+				box = "[x] "
+			} else {
+				box = "[ ] "
+			}
+		}
+		warn := ""
+		if len(conflicts[e.Seq]) > 0 {
+			warn = " ⚠"
+		}
+		fmt.Fprintf(b, "%s%s#%d %s %s  %s%s\n", mark, box, e.Seq, effectKindText(e.Kind), e.Path, e.At.Format("15:04:05"), warn)
+	}
+	b.WriteString("\n")
+}
+
+// effectKindText 把效果类型翻成中文标签。写效果（write）和删效果（delete）
+// 的逆操作不同，标签上分清能少看一次详情。
+func effectKindText(k effects.Kind) string {
+	switch k {
+	case effects.KindWrite:
+		return "写"
+	case effects.KindDelete:
+		return "删"
+	default:
+		return string(k)
+	}
 }
 
 // detailView computes and formats project details - O(n) for n configs
@@ -926,6 +1476,18 @@ func defaultKeys() keyMap {
 		"batchStart": {"A"},
 		"batchStop":  {"S"},
 		"pickDir":    {"ctrl+d"},
+		"undo":       {"z"},
+		"redo":       {"y"},
+		// 效果页的选择/乱序撤回：j/k 在效果栈里移动，enter 撤掉选中行。
+		// 只在效果标签页生效，其它页仍归列表用。
+		"effUp":     {"k"},
+		"effDown":   {"j"},
+		"effRevert": {"enter"},
+		// 批量勾选：x 勾/取消当前行，X 全选/全不选，enter 在有勾选时批量撤回。
+		"effToggle":    {"x"},
+		"effSelectAll": {"X"},
+		// f 进入路径过滤输入态；过滤词走服务端 ?path=，前端不做第二套过滤。
+		"effFilter": {"f"},
 	}
 }
 
@@ -1092,9 +1654,14 @@ type Msg struct {
 	err    error
 	lines  []logs.Line
 	runID  string
-	client *api.Client // resolved client, assigned to the model by handleMsg
-	addOK  bool        // an add-project submission succeeded; leave add mode
-	note   string      // human-readable result of a successful action
+	client *api.Client          // resolved client, assigned to the model by handleMsg
+	addOK  bool                 // an add-project submission succeeded; leave add mode
+	note   string               // human-readable result of a successful action
+	eff    *api.EffectsResponse // refreshed effect/redo stacks, set by effects cmds
+	// conflict 非空表示服务端以 409 拒绝了这次撤回（会覆盖后写的同路径）。
+	// handleMsg 把它转成 effPending，等用户再按一次 enter 强制。
+	conflictKey  string
+	conflictSeqs []int64
 }
 
 func runliteCLI() string {
@@ -1224,14 +1791,20 @@ func helpView() string {
   r          - 重启选中的项目
   del        - 移除选中的项目（y 确认 / n 取消）
   a          - 添加新项目（表单内 ctrl+d 打开目录选择对话框）
-  t          - 切换右侧标签页（日志/配置/高级）
+  t          - 切换右侧标签页（日志/配置/高级/效果）
   A / S      - 批量启动全部 / 批量停止全部
+  z / y      - 撤回最近一次效果 / 重做最近一次撤回（效果标签页）
+  j / k      - 在效果栈里上下选择（效果标签页）
+  x / X      - 勾选当前行 / 全选效果栈（效果标签页）
+  enter      - 有勾选时批量撤回选中的效果，否则撤选中行（效果标签页）
+              会顶掉后写的同路径时先被拒，再按一次 enter 强制
+  f          - 路径前缀过滤效果栈（效果标签页；enter 应用，esc 清除）
   tab        - 表单内切换输入框焦点
   esc        - 退出当前表单/模式
   q          - 退出程序
   ?          - 显示此帮助
 
 按键可在 ~/.runlite/tui_keys.json 中自定义，例如 {"stop": ["x"]}
-提示：右侧实时显示项目详情与日志
+提示：右侧实时显示项目详情与日志；"效果"页可查看写/删效果栈并撤销重做（z 撤回 / y 重做 / jk 选行后 enter 乱序撤回 / f 路径过滤）
 `
 }

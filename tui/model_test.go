@@ -33,12 +33,15 @@ func TestTabCycling(t *testing.T) {
 	if m.rightTab != 1 {
 		t.Fatalf("t 应切到配置页, got %d", m.rightTab)
 	}
-	// 再按三次: 1 -> 2 -> 0 -> 1
-	send(t, m, runes("t"))
-	send(t, m, runes("t"))
-	send(t, m, runes("t"))
-	if m.rightTab != 1 {
-		t.Fatalf("三次循环应回到配置页, got %d", m.rightTab)
+	// 四个标签页：日志(0) 配置(1) 高级(2) 效果(3)。从配置页出发走完一圈回到配置页。
+	for _, want := range []int{2, 3, 0, 1} {
+		send(t, m, runes("t"))
+		if m.rightTab != want {
+			t.Fatalf("应切到第 %d 个标签页, got %d", want, m.rightTab)
+		}
+	}
+	if len(tabNames) != 4 {
+		t.Fatalf("标签页数量应为 4, got %d (%v)", len(tabNames), tabNames)
 	}
 }
 
@@ -188,7 +191,7 @@ func TestViewRendersAllTabs(t *testing.T) {
 	m := NewModel()
 	send(t, m, tea.WindowSizeMsg{Width: 100, Height: 40})
 	send(t, m, Msg{projs: []api.ProjectView{{ID: "a", Name: "Alpha"}}})
-	for tab := 0; tab < 3; tab++ {
+	for tab := 0; tab < len(tabNames); tab++ {
 		m.rightTab = tab
 		if v := m.View(); v == "" {
 			t.Fatalf("tab %d 渲染为空", tab)

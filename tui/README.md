@@ -1,6 +1,6 @@
 # Runlite TUI - 文本用户界面
 
-runlite 的终端版本，替代原有的 GUI。基于 Bubbletea 框架构建。
+runlite 的终端版本，与 CLI、GUI 并列的第三种客户端。基于 Bubbletea 框架构建。
 
 ## 功能特性
 
@@ -9,6 +9,7 @@ runlite 的终端版本，替代原有的 GUI。基于 Bubbletea 框架构建。
 - **实时日志**: 查看项目运行日志，支持跟随模式
 - **项目添加移除**: 添加新项目到管理列表，从列表中移除项目
 - **状态监控**: 实时监控 daemon 连接状态和项目状态
+- **撤回/重做**: "效果"标签页查看写/删效果栈与重做栈；`z` 撤回最近一次（LIFO）、`y` 重做；`j`/`k` 选行后 `enter` 乱序撤回任意一条；`x`/`X` 勾选后 `enter` 批量撤回多条
 
 ## 快捷键操作
 
@@ -22,8 +23,13 @@ runlite 的终端版本，替代原有的 GUI。基于 Bubbletea 框架构建。
 | del | 移除 | 删除当前选中的项目（y 确认 / n 取消） |
 | a | 添加 | 打开添加项目表单 |
 | ctrl+d | 目录选择 | 表单内打开原生文件夹选择对话框 |
-| t | 标签页 | 切换右侧面板（日志/配置/高级） |
+| t | 标签页 | 切换右侧面板（日志/配置/高级/效果） |
 | A / S | 批量操作 | 批量启动全部 / 批量停止全部 |
+| z / y | 撤回/重做 | 效果标签页：`z` 撤回最近一次效果（LIFO），`y` 重做最近一次撤回 |
+| j / k | 效果选择 | 效果标签页：在效果栈里上下移动选中行 |
+| x / X | 勾选/全选 | 效果标签页：`x` 勾/取消当前行，`X` 全选/全不选效果栈 |
+| enter | 撤回 | 效果标签页：有勾选时批量撤回勾选的多条；没勾选时乱序撤回选中行；会顶掉后写的同路径时先被拒，再按一次 enter 强制 |
+| f | 路径过滤 | 效果标签页：输入路径前缀（如 `src/`），enter 应用过滤，esc 清除 |
 | tab | 切换 | 在输入框之间切换焦点 |
 | esc | 取消 | 退出表单模式或帮助视图 |
 | q | 退出 | 退出程序 |
@@ -44,13 +50,25 @@ cd tui
 go build -o runlite-tui
 ```
 
+或随整套客户端一起构建（推荐，会走 gofmt/vet/test 门并打包成独立 zip）：
+
+```powershell
+cd ..
+.\build.ps1 -TUI
+```
+
+产物是 `dist\runlite-tui-<版本>-windows-amd64.zip`，解压后 `runlite-tui.exe`
+与 `runlite.exe` 同目录。它是纯 Go（无 CGO、无外部运行时），任何终端都能跑，包括 SSH 里。
+
 ### 运行
 
 ```bash
 ./runlite-tui
 ```
 
-确保 daemon 正在运行，如果没有，TUI 会自动尝试启动它。
+确保 daemon 正在运行；如果没有，TUI 会自动尝试启动它。自动拉起需要同目录有
+`runlite.exe`（zip 里自带），或者 `runlite` 在 PATH 上。启动后自动连接 daemon，
+不需要先手动 `runlite daemon start`。
 
 ## 与 CLI 的区别
 
@@ -74,14 +92,14 @@ go build -o runlite-tui
 
 ```
 tui/
-├── main.go              # 程序入口
-├── model.go             # 主逻辑和状态管理（含帮助视图）
-├── optimizations.go     # 摘要/裁剪等辅助函数
-├── model_test.go        # 状态机与配置单元测试
-├── batch_e2e_test.go    # 批量操作端到端测试（go test -tags e2e，需真实 daemon）
-├── config_e2e_test.go   # tui_config.json 端到端验证（go test -tags e2e）
-├── testing_framework.go # 实验代码（//go:build ignore，不参与构建）
-└── go.mod               # 模块定义
+├── main.go             # 程序入口
+├── model.go            # 主逻辑和状态管理（含帮助视图、效果页）
+├── model_test.go       # 状态机、配置与标签页单元测试
+├── effects_test.go     # 效果栈渲染、按键绑定与空态单元测试
+├── effects_e2e_test.go # 撤回/重做端到端（真实 daemon + 真实磁盘）
+├── batch_e2e_test.go   # 批量操作端到端测试（go test -tags e2e，需真实 daemon）
+├── config_e2e_test.go  # tui_config.json 端到端验证（go test -tags e2e）
+└── go.mod              # 模块定义
 ```
 
 ## 配置选项
@@ -108,15 +126,21 @@ tui/
 2. **批量操作**: A/S 对每个项目串行调用 daemon 接口，项目多时耗时线性增长
 3. **日志缓冲区**: 有最大字节数限制
 4. **目录对话框**: 依赖 PowerShell COM，仅 Windows 可用（可手动输入路径兜底）
+5. **乱序/批量撤回同路径会覆盖后写**: 对同一个文件的多次写入，撤掉较旧那条（`enter` 单条）
+   或批量里勾选了较旧那条时，它的逆操作是"恢复当时的旧内容"，会把较新那条写下去的内容顶掉。
+   精确性只对 `z` 的 LIFO 撤回成立。**服务端默认拦截这种撤回**（返回冲突、磁盘不动），
+   界面会提示"先撤 #N"；确认要覆盖时 TUI 再按一次 `enter`、CLI 加 `--force`、GUI 弹确认框。
+   重做栈与剩余条数在效果页可见，用来判断。
 
 ## 未来改进
 
 - [x] 支持文件对话框选择目录（表单内 ctrl+d）
-- [x] 多标签页切换（日志/配置/高级，t 键循环）
+- [x] 多标签页切换（日志/配置/高级/效果，t 键循环）
 - [x] 搜索过滤项目（/ 键，按名称过滤）
 - [x] 批量操作支持（A 批量启动 / S 批量停止）
 - [x] 更多色彩高亮（运行状态、日志错误行、连接状态）
 - [x] 键盘布局自定义（~/.runlite/tui_keys.json）
+- [x] 撤回/重做：效果标签页查看写/删效果栈与重做栈，`z` 撤回 / `y` 重做 / `jk` 选行后 `enter` 乱序撤回 / `x`·`X` 勾选后 `enter` 批量撤回
 
 ## 与原有 GUI 对比
 
@@ -128,6 +152,7 @@ tui/
 | 部署 | 需要图形环境 | 任意 SSH/Terminal |
 | 跨平台 | Windows/macOS/Linux | 同左 |
 | 内存占用 | ~50-100MB | ~10-20MB |
+| 撤回/重做 | 文件面板内撤销/重做（LIFO），「批量撤回」按编号列表 | 效果标签页查看两栈，`z`/`y` LIFO，`jk`+`enter` 乱序，`x`·`X`+`enter` 批量 |
 
 ## 构建要求
 
