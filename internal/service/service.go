@@ -47,6 +47,14 @@ type Service struct {
 	// 变更列表持久化在 daemon 主目录（不写用户仓库）。
 	ide         *ide.Engine
 	changelists *ide.ChangelistStore
+
+	// java 是每个工程一个的 jdtls 会话（懒启动）。索引缓存写在主目录 lsp/ 下，
+	// 不碰用户仓库。
+	java *javaServers
+
+	// debug 是每个工程最多一个的 JDWP 会话（attach 才有）。
+	debugMu sync.Mutex
+	debug   map[string]*debugSession
 }
 
 func New(paths *config.Paths) (*Service, error) {
@@ -65,6 +73,16 @@ func New(paths *config.Paths) (*Service, error) {
 		effects:     effects.New(paths.Effects),
 		ide:         ide.NewEngine(),
 		changelists: ide.NewChangelistStore(paths.Home)}
+	s.debug = map[string]*debugSession{}
+	s.java = newJavaServers(paths.Home, func() map[string]string {
+		s.setMu.Lock()
+		defer s.setMu.Unlock()
+		out := make(map[string]string, len(s.set.JdkPaths))
+		for k, v := range s.set.JdkPaths {
+			out[k] = v
+		}
+		return out
+	})
 	s.mgr = proc.NewManager(proc.Options{
 		RunsDir:        paths.Runs,
 		RingSize:       set.RingSize,
@@ -85,7 +103,11 @@ func duration(s string, def time.Duration) time.Duration {
 	return def
 }
 
-func (s *Service) Close() { s.mgr.Close() }
+func (s *Service) Close() {
+	s.java.closeAll()
+	s.closeDebug()
+	s.mgr.Close()
+}
 
 func (s *Service) Report() *env.Report {
 	s.mu.Lock()
@@ -382,6 +404,10 @@ func (s *Service) Logs(key string, n int, since int, grep string) (*proc.Run, []
 		out = filtered
 	}
 	return r, logs.WithLevels(out), nil
+}
+
+func (s *Service) CodeAction(key, uri string, only []string) ([]any, error) {
+	return []any{}, nil
 }
 
 func (s *Service) LogPath(key string) (string, error) {
