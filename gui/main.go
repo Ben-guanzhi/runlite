@@ -84,6 +84,7 @@ type gui struct {
 	stopBtn    *widget.Button
 	restartBtn *widget.Button
 	buildBtn   *widget.Button
+	testBtn    *widget.Button
 	addBtn     *widget.Button
 	removeBtn  *widget.Button
 	refreshBtn *widget.Button
@@ -239,6 +240,7 @@ func (g *gui) build() {
 	g.stopBtn = widget.NewButtonWithIcon("停止", theme.MediaStopIcon(), func() { g.act("停止", g.doStop) })
 	g.restartBtn = widget.NewButtonWithIcon("重启", theme.ViewRefreshIcon(), func() { g.act("重启", g.doRestart) })
 	g.buildBtn = widget.NewButtonWithIcon("打包", theme.DownloadIcon(), func() { g.act("打包", g.doBuild) })
+	g.testBtn = widget.NewButtonWithIcon("测试", theme.MediaPlayIcon(), g.askTests)
 	refreshProjectBtn := widget.NewButtonWithIcon("重新检测", theme.ViewRefreshIcon(), func() { g.act("重新检测", g.doRefreshProject) })
 	g.addBtn = widget.NewButtonWithIcon("添加项目…", theme.ContentAddIcon(), g.doAdd)
 	g.removeBtn = widget.NewButtonWithIcon("移除", theme.ContentRemoveIcon(), g.askRemove)
@@ -274,7 +276,7 @@ func (g *gui) build() {
 		container.NewHBox(g.cfgSelect, g.profSelect), nil, layout.NewSpacer())
 	headerRow := container.NewVBox(
 		header,
-		container.NewHBox(g.startBtn, g.stopBtn, g.restartBtn, g.buildBtn, refreshProjectBtn),
+		container.NewHBox(g.startBtn, g.stopBtn, g.restartBtn, g.buildBtn, g.testBtn, refreshProjectBtn),
 	)
 	rightTop := container.NewBorder(headerRow, nil, nil, nil, g.tabs)
 
@@ -337,6 +339,12 @@ func (g *gui) build() {
 			func(fyne.Shortcut) { g.showGitTab(); g.gitPane.showPull() })
 		c.AddShortcut(&desktop.CustomShortcut{KeyName: fyne.Key9, Modifier: fyne.KeyModifierAlt},
 			func(fyne.Shortcut) { g.showGitTab() })
+		// F12 跳转定义（IDEA 的 Ctrl+B）：语义来自 jdtls，预览里点一下定位位置。
+		c.AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyF12},
+			func(fyne.Shortcut) { g.files.goToDefinition() })
+		// Ctrl+Alt+J：jdtls 的安装/导入状态。没装时直接告诉用户怎么装。
+		c.AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyJ, Modifier: fyne.KeyModifierControl | fyne.KeyModifierAlt},
+			func(fyne.Shortcut) { g.files.showJavaStatus() })
 	}
 	// 关窗口前处理未保存的文件：静默丢改动比多一个确认框更糟。
 	g.win.SetCloseIntercept(func() {
@@ -1029,7 +1037,7 @@ func (g *gui) refreshTheme() {
 	if g.files != nil && g.files.curPath != "" {
 		text := g.files.preview.Text()
 		g.files.preview.SetText(text)
-		applyHighlight(g.files.preview, text, languageFor(g.files.curPath))
+		applyHighlight(g.files.preview.TextGrid, text, languageFor(g.files.curPath))
 	}
 }
 

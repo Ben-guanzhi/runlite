@@ -89,10 +89,15 @@ type filePanel struct {
 	isDir    map[string]bool
 	loaded   map[string]bool
 
-	preview       *widget.TextGrid
+	preview       *previewGrid
 	previewScroll *jumpScroll
 	editor        *widget.Entry
 	host          *fyne.Container
+	// editHost 是编辑模式下“编辑框 + 实时高亮镜像”的分栏；离开编辑模式就丢掉，
+	// 避免同一个 previewScroll 被两个容器同时持有。
+	editHost *container.Split
+	// highlightGen 是防抖代数：只有最后一次改动能刷新高亮，避免逐键重画 TextGrid。
+	highlightGen int
 
 	pathLabel   *widget.Label
 	info        *widget.Label
@@ -101,6 +106,7 @@ type filePanel struct {
 	redoBtn     *widget.Button
 	editBtn     *widget.Button
 	completeBtn *widget.Button // Ctrl+Space：按光标上下文向 daemon 要补全候选
+	defBtn      *widget.Button // F12：向 jdtls 要定义位置，见 gui/java.go
 	reloadBtn   *widget.Button
 	batchBtn    *widget.Button // 批量撤回：按编号列表逐条撤，见 batchRevert
 	exportBtn   *widget.Button // 导出效果归档（zip），见 exportArchive
@@ -110,7 +116,16 @@ type filePanel struct {
 	curPath string
 	content string
 	mode    string // "view" 或 "edit"
-	dirty   bool
+	// jumpLine 是最近一次定位的 1 基行号（0 表示没定位过）。预览滚过去之后就
+	// 记在这里，切到编辑时用它把光标放到同一行，切回预览时也再滚一次——
+	// 否则来回切一次标签，定位就丢了。
+	jumpLine int
+	// 预览里的“光标”：TextGrid 没有插入符，点击时记下所在格（0 基行列），
+	// F12 用它向 jdtls 查定义。编辑模式改用 Entry 自己的光标。
+	cursorRow int
+	cursorCol int
+	hasCursor bool
+	dirty     bool
 
 	root fyne.CanvasObject
 }
@@ -143,7 +158,7 @@ func newFilePanel(g *gui) *filePanel {
 		p.openFile(uid)
 	}
 
-	p.preview = widget.NewTextGrid()
+	p.preview = newPreviewGrid(p)
 	p.preview.ShowLineNumbers = true
 	p.preview.ShowWhitespace = false
 	// TextGrid 只会按内容撑高，本身不负责滚动：跳转定位要靠外层 Scroll 改偏移。
@@ -153,9 +168,11 @@ func newFilePanel(g *gui) *filePanel {
 	p.editor.TextStyle = fyne.TextStyle{Monospace: true}
 	p.editor.Wrapping = fyne.TextWrapOff
 	p.editor.OnChanged = func(string) {
-		if p.mode == "edit" {
-			p.setDirty(true)
+		if p.mode != "edit" {
+			return
 		}
+		p.setDirty(true)
+		p.scheduleHighlight()
 	}
 
 	p.host = container.NewStack(p.previewScroll)
@@ -174,10 +191,11 @@ func newFilePanel(g *gui) *filePanel {
 	p.exportBtn = widget.NewButtonWithIcon("导出", theme.DownloadIcon(), func() { p.exportArchive() })
 	p.importBtn = widget.NewButtonWithIcon("导入", theme.UploadIcon(), func() { p.g.importArchive() })
 	p.completeBtn = widget.NewButtonWithIcon("补全", theme.SearchIcon(), func() { p.complete() })
+	p.defBtn = widget.NewButtonWithIcon("定义", theme.NavigateNextIcon(), func() { p.goToDefinition() })
 
 	top := container.NewBorder(nil, nil, nil,
 		container.NewHBox(p.reloadBtn, p.undoBtn, p.redoBtn, p.batchBtn, p.exportBtn, p.importBtn,
-			p.completeBtn, p.editBtn, p.saveBtn),
+			p.completeBtn, p.defBtn, p.editBtn, p.saveBtn),
 		p.pathLabel)
 	content := container.NewBorder(top, p.info, nil, nil, p.host)
 	p.root = content
@@ -208,6 +226,8 @@ func (p *filePanel) reset(key string) {
 	p.children = map[string][]string{}
 	p.isDir = map[string]bool{}
 	p.loaded = map[string]bool{}
+	p.jumpLine = 0
+	p.clearCursor()
 	p.tree.Refresh()
 	if hadFile {
 		p.mode = "view"
@@ -288,6 +308,8 @@ func (p *filePanel) openFileAt(rel string, line int) {
 	}
 	p.curPath = rel
 	p.content = content
+	p.jumpLine = 0
+	p.clearCursor()
 	p.setDirty(false)
 	p.pathLabel.SetText(rel)
 	p.mode = "view"
@@ -302,7 +324,7 @@ func (p *filePanel) openFileAt(rel string, line int) {
 		p.info.SetText(fmt.Sprintf("%d 行 · %s", countLines(content), languageFor(rel)))
 	}
 	p.preview.SetText(strings.ReplaceAll(shown, "\r\n", "\n"))
-	applyHighlight(p.preview, shown, languageFor(rel))
+	applyHighlight(p.preview.TextGrid, shown, languageFor(rel))
 	p.editor.SetText(content)
 	if isBinary(content) {
 		p.info.SetText("二进制文件：不预览，可在编辑模式下查看字节对应的文本")
@@ -312,6 +334,11 @@ func (p *filePanel) openFileAt(rel string, line int) {
 		p.jumpToLine(line)
 		p.info.SetText(fmt.Sprintf("已定位 %s:%d · %d 行 · %s", rel, line, countLines(content), languageFor(rel)))
 	}
+}
+
+// clearCursor 换文件时清掉预览里记录的点击位置。
+func (p *filePanel) clearCursor() {
+	p.cursorRow, p.cursorCol, p.hasCursor = 0, 0, false
 }
 
 // jumpToLine 滚到第 line 行（1 基），目标行上方留几行上下文。
@@ -335,12 +362,63 @@ func (p *filePanel) jumpToLine(line int) {
 	}
 	row := line - 1
 
+	p.jumpLine = line
+
 	const contextRows = 3 // 目标行上方留几行上下文，别让它贴在最顶上
 	top := row - contextRows
 	if top < 0 {
 		top = 0
 	}
 	p.previewScroll.JumpTo(float32(top) * p.lineHeight())
+
+	if p.mode == "edit" {
+		p.locateEditor(line)
+	}
+}
+
+// locateEditor 把编辑框光标放到第 line 行（1 基），让 Entry 自己把光标滚进视野。
+//
+// Fyne 的 Entry 不暴露内部滚动偏移（ensureCursorVisible 在 renderer 里），能用的
+// 就是"移动光标 + Refresh"：目标行会出现在视野里（靠下缘），不像预览那样页顶
+// 对齐、留上下文行。这是控件能力边界，不是漏做。
+func (p *filePanel) locateEditor(line int) {
+	if line <= 0 {
+		return
+	}
+	rows := countLines(strings.ReplaceAll(p.editor.Text, "\r\n", "\n"))
+	if rows < 1 {
+		rows = 1
+	}
+	if line > rows {
+		line = rows
+	}
+	p.editor.CursorRow = line - 1
+	p.editor.CursorColumn = 0
+	p.editor.Refresh()
+}
+
+// scheduleHighlight 防抖刷新编辑时的高亮镜像。逐键 SetText 会把 TextGrid 的
+// 单元格重建几十次，滚动后出现半截行；250ms 的合并输入既可接受又不闪。
+func (p *filePanel) scheduleHighlight() {
+	p.highlightGen++
+	gen := p.highlightGen
+	time.AfterFunc(250*time.Millisecond, func() {
+		fyne.Do(func() {
+			if p.mode == "edit" && p.highlightGen == gen {
+				p.refreshEditPreview()
+			}
+		})
+	})
+}
+
+// refreshEditPreview 用编辑框当前内容重画高亮镜像（只在编辑模式使用）。
+func (p *filePanel) refreshEditPreview() {
+	if p.curPath == "" {
+		return
+	}
+	text := p.editor.Text
+	p.preview.SetText(text)
+	applyHighlight(p.preview.TextGrid, text, languageFor(p.curPath))
 }
 
 // lineHeight 是一行预览的高度（像素）。
@@ -358,18 +436,34 @@ func (p *filePanel) toggleEdit() {
 	}
 	if p.mode == "view" {
 		p.mode = "edit"
-		p.host.Objects = []fyne.CanvasObject{p.editor}
+		// 编辑时下方保留一块实时高亮镜像：Fyne 的 Entry 不能带高亮，但可以
+		// 把高亮放在它旁边。防抖 250ms，见 scheduleHighlight。
+		p.editHost = container.NewVSplit(p.editor, p.previewScroll)
+		p.editHost.SetOffset(0.55)
+		p.host.Objects = []fyne.CanvasObject{p.editHost}
 		p.host.Refresh()
+		p.refreshEditPreview()
 		p.editBtn.SetText("预览")
+		// 从 Spring 面板/诊断定位过来的文件，进编辑也要落在同一行。
+		if p.jumpLine > 0 {
+			p.locateEditor(p.jumpLine)
+			p.info.SetText(fmt.Sprintf("编辑 · 光标已定位 %s:%d", p.curPath, p.jumpLine))
+		}
 		return
 	}
 	p.mode = "view"
-	p.host.Objects = []fyne.CanvasObject{p.preview}
+	p.editHost = nil
+	p.highlightGen++ // 丢掉在飞的防抖刷新
+	p.host.Objects = []fyne.CanvasObject{p.previewScroll}
 	p.host.Refresh()
 	p.editBtn.SetText("编辑")
 	// 从编辑回到预览时用编辑框里的内容重画：所见即即将保存的内容。
 	p.preview.SetText(p.editor.Text)
-	applyHighlight(p.preview, p.editor.Text, languageFor(p.curPath))
+	applyHighlight(p.preview.TextGrid, p.editor.Text, languageFor(p.curPath))
+	// SetText 会把滚动归零：有定位过的行就再滚一次，别让来回切标签把位置丢掉。
+	if p.jumpLine > 0 {
+		p.jumpToLine(p.jumpLine)
+	}
 }
 
 func (p *filePanel) save() {
@@ -388,7 +482,7 @@ func (p *filePanel) save() {
 	p.setDirty(false)
 	p.info.SetText("已保存 " + p.curPath + "（" + fmt.Sprintf("%d 行", countLines(p.content)) + "）")
 	p.preview.SetText(p.editor.Text)
-	applyHighlight(p.preview, p.editor.Text, languageFor(p.curPath))
+	applyHighlight(p.preview.TextGrid, p.editor.Text, languageFor(p.curPath))
 }
 
 func (p *filePanel) setDirty(d bool) {

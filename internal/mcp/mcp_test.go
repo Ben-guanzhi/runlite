@@ -69,6 +69,9 @@ type fake struct {
 	gitBranch   string
 	ideKey      string
 	ideReq      ide.CompletionRequest
+	javaReq     ide.PositionRequest
+	testKey     string
+	testFilter  string
 }
 
 func (f *fake) Build(key, target string, wait bool) (*proc.Run, error) {
@@ -428,10 +431,10 @@ func TestInitializeAndToolList(t *testing.T) {
 		"git_graph", "git_log", "git_pull", "git_push", "git_rebase", "git_remotes", "git_rename_branch",
 		"git_reset", "git_resolve", "git_revert", "git_stage", "git_stash", "git_tag",
 		"git_unstage", "git_workspace",
-		"import_effects_archive", "list_all_effects", "list_effects", "list_projects",
+		"import_effects_archive", "java_definition", "java_hover", "list_all_effects", "list_effects", "list_projects",
 		"project_status", "read_logs", "redo_effect", "remove_project", "revert_effect",
 		"spring_check", "spring_complete", "spring_model",
-		"start_project", "stop_project"}
+		"start_project", "stop_project", "test_project"}
 	for i, name := range want {
 		tv := toolsOut[i].(map[string]any)
 		if tv["name"] != name {

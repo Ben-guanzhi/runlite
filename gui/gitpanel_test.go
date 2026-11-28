@@ -195,7 +195,8 @@ func TestGitPanelStageMovesFileBetweenGroups(t *testing.T) {
 		return p.ws != nil && p.ws.Untracked == 1
 	})
 
-	// 选中 notes.txt 那一行，再点"暂存"。
+	// 选中 notes.txt 那一行，再点"暂存"。轮询刷新会重建行，但面板保留选中
+	// （按路径 + 暂存状态恢复），所以选完立刻断言也是对的。
 	selectGitRow(t, g, "notes.txt")
 	if d, ok := any(g.gitPane.stageBtn).(fyne.Disableable); ok && d.Disabled() {
 		t.Fatalf("选中未暂存文件后暂存按钮不该禁用")

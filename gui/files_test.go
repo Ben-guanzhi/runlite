@@ -778,6 +778,54 @@ func TestJumpToLineClampsToFile(t *testing.T) {
 	p.jumpToLine(5)
 }
 
+// TestToggleEditKeepsJumpLine 盯住编辑模式的定位：从 Spring 面板定位到某行后切
+// 到编辑，光标应落在同一行；切回预览时预览要再滚到那一行（SetText 会把偏移归零）。
+func TestToggleEditKeepsJumpLine(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	g := &gui{}
+	g.app = a
+	g.win = a.NewWindow("gui-jump-edit")
+	p := newFilePanel(g)
+	g.win.SetContent(p.root)
+	g.win.Resize(fyne.NewSize(900, 600))
+	p.preview.Resize(fyne.NewSize(600, 400))
+
+	text := strings.Repeat("line\n", 120)
+	p.curPath = "src/Big.java"
+	p.content = text
+	p.preview.SetText(text)
+	p.editor.SetText(text)
+	p.jumpToLine(80)
+	if p.jumpLine != 80 {
+		t.Fatalf("定位行应记为 80，实得 %d", p.jumpLine)
+	}
+
+	p.toggleEdit()
+	if p.mode != "edit" {
+		t.Fatalf("应切到编辑模式，实得 %q", p.mode)
+	}
+	if p.editor.CursorRow != 79 || p.editor.CursorColumn != 0 {
+		t.Fatalf("编辑光标应在第 80 行第 0 列，实得 %d:%d", p.editor.CursorRow, p.editor.CursorColumn)
+	}
+
+	// 越界行号夹到最后一行，不 panic。
+	p.jumpToLine(99999)
+	if p.editor.CursorRow < 0 || p.editor.CursorRow > 120 {
+		t.Fatalf("越界定位后光标行越界：%d", p.editor.CursorRow)
+	}
+
+	// 回到预览：SetText 把偏移归零后，应再滚回当前定位行（再定一次 80）。
+	p.jumpToLine(80)
+	p.toggleEdit()
+	if p.mode != "view" {
+		t.Fatalf("应切回预览，实得 %q", p.mode)
+	}
+	if want := float32(80-1-3) * p.lineHeight(); p.previewScroll.pending != want {
+		t.Fatalf("切回预览的目标偏移 = %v，期望 %v", p.previewScroll.pending, want)
+	}
+}
+
 // TestGUILogLevelFilterKeepsFailureBanner 盯住日志区的两个用户可见行为：
 // 级别过滤只影响显示（全部行里仍有 DEBUG），以及失败横幅独立于过滤显示。
 func TestGUILogLevelFilterKeepsFailureBanner(t *testing.T) {

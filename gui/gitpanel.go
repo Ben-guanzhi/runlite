@@ -293,10 +293,39 @@ func (p *gitPanel) apply(ws *git.Workspace) {
 	if len(rows) == 0 {
 		rows = append(rows, changeRow{header: true, title: "工作区干净"})
 	}
+	// 刷新是周期性的（项目轮询会顺带拉一次工作区），不能把用户的选择清掉：
+	// 否则每隔一两秒选中行就消失，暂存/提交按钮跟着变灰——测试里表现为"偶发失败"，
+	// 真实使用里是没法操作。按路径 + 暂存状态恢复选中；找不到再退回同名文件。
+	prevPath, prevStaged := "", false
+	if ch, ok := p.selectedChange(); ok {
+		prevPath, prevStaged = ch.Path, ch.Staged
+	}
 	p.rows = rows
-	p.sel = -1
-	p.list.UnselectAll()
 	p.list.Refresh()
+	restored := -1
+	if prevPath != "" {
+		for i, r := range rows {
+			if !r.header && r.change.Path == prevPath && r.change.Staged == prevStaged {
+				restored = i
+				break
+			}
+		}
+		if restored < 0 {
+			for i, r := range rows {
+				if !r.header && r.change.Path == prevPath {
+					restored = i
+					break
+				}
+			}
+		}
+	}
+	if restored >= 0 {
+		p.sel = restored
+		p.list.Select(restored)
+	} else {
+		p.sel = -1
+		p.list.UnselectAll()
+	}
 
 	summary := fmt.Sprintf("%d 个已暂存 · %d 个未暂存", ws.Staged, ws.Unstaged)
 	if ws.Untracked > 0 {
@@ -1140,6 +1169,7 @@ func (p *gitPanel) showMore() {
 		widget.NewButton("文件历史", p.showFileLogSelected),
 		widget.NewButton("解决冲突：采用我方", func() { p.resolveSelected("ours") }),
 		widget.NewButton("解决冲突：采用对方", func() { p.resolveSelected("theirs") }),
+		widget.NewButton("解决冲突：逐块选择…", p.resolveBlocksSelected),
 		widget.NewButton("与某版本比较…", p.showCompare),
 		widget.NewButton("提交图…", p.showGraph),
 		widget.NewButton("变更列表…", p.showChangelists),
@@ -1852,6 +1882,125 @@ func (p *gitPanel) resolveSelected(side string) {
 				return "已按" + sideLabel(side) + "解决 " + path, nil
 			})
 		}, p.g.win)
+}
+
+// resolveBlocksSelected 是 3-way 的逐块版：一次展示一块，四个按钮决定归宿。
+// 全部块选完后一次性写盘；若还有块被 skip，则不自动 git add。
+func (p *gitPanel) resolveBlocksSelected() {
+	ch, ok := p.selectedChange()
+	if !ok {
+		p.status.SetText("逐块解决：先在列表里选一个冲突文件")
+		return
+	}
+	if ch.Status != "conflict" {
+		p.status.SetText("逐块解决：选中的文件不是冲突状态")
+		return
+	}
+	c, err := p.g.ensureClient()
+	if err != nil || c == nil {
+		p.status.SetText("逐块解决：daemon 未连接")
+		return
+	}
+	key, path := p.curKey, ch.Path
+	go func() {
+		cf, err := c.GitConflicts(key, path)
+		fyne.Do(func() {
+			if p.curKey != key {
+				return
+			}
+			if err != nil {
+				p.status.SetText("逐块解决：" + err.Error())
+				return
+			}
+			if len(cf.Blocks) == 0 {
+				p.status.SetText("逐块解决：" + path + " 没有冲突标记")
+				return
+			}
+			p.askBlock(c, key, path, cf, 0, nil)
+		})
+	}()
+}
+
+// askBlock 逐块弹窗；idx 到末尾时提交选择。
+func (p *gitPanel) askBlock(c *api.Client, key, path string, cf *git.ConflictFile, idx int, choices []string) {
+	if idx >= len(cf.Blocks) {
+		p.applyBlockChoices(c, key, path, choices)
+		return
+	}
+	b := cf.Blocks[idx]
+	text := fmt.Sprintf("块 %d / %d（第 %d 行）\n\n「%s」\n%s\n\n「%s」\n%s",
+		idx+1, len(cf.Blocks), b.Line,
+		firstNonEmptyStr(b.OursLabel, "我方"), blockPreview(b.Ours),
+		firstNonEmptyStr(b.TheirsLabel, "对方"), blockPreview(b.Theirs))
+	label := widget.NewLabel(text)
+	label.TextStyle = fyne.TextStyle{Monospace: true}
+	label.Wrapping = fyne.TextWrapWord
+
+	var d *dialog.CustomDialog
+	d = dialog.NewCustom("逐块解决 · "+path, "取消", container.NewPadded(container.NewVBox(
+		label,
+		widget.NewSeparator(),
+		container.NewHBox(
+			widget.NewButton("采用我方", func() {
+				d.Hide()
+				p.askBlock(c, key, path, cf, idx+1, append(choices, git.ChoiceOurs))
+			}),
+			widget.NewButton("采用对方", func() {
+				d.Hide()
+				p.askBlock(c, key, path, cf, idx+1, append(choices, git.ChoiceTheirs))
+			}),
+			widget.NewButton("两者都保留", func() {
+				d.Hide()
+				p.askBlock(c, key, path, cf, idx+1, append(choices, git.ChoiceBoth))
+			}),
+			widget.NewButton("保留标记（跳过）", func() {
+				d.Hide()
+				p.askBlock(c, key, path, cf, idx+1, append(choices, git.ChoiceSkip))
+			}),
+		),
+	)), p.g.win)
+	d.Resize(fyne.NewSize(860, 520))
+	d.Show()
+}
+
+func (p *gitPanel) applyBlockChoices(c *api.Client, key, path string, choices []string) {
+	go func() {
+		cf, err := c.GitResolveBlocks(key, path, choices, true)
+		fyne.Do(func() {
+			if p.curKey != key {
+				return
+			}
+			if err != nil {
+				p.status.SetText("逐块解决：" + err.Error())
+				return
+			}
+			if n := len(cf.Blocks); n > 0 {
+				p.status.SetText(fmt.Sprintf("已写入 %s；还剩 %d 个冲突块", path, n))
+			} else {
+				p.status.SetText("已解决全部冲突并暂存 " + path)
+			}
+			go p.refresh()
+		})
+	}()
+}
+
+// blockPreview 只显示前 12 行：对话框不是 diff 编辑器，够判断取舍即可。
+func blockPreview(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "（空）"
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > 12 {
+		return strings.Join(lines[:12], "\n") + fmt.Sprintf("\n…（共 %d 行）", len(lines))
+	}
+	return s
+}
+
+func firstNonEmptyStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }
 
 // showCompare 是 IDEA 的 Compare with Revision：与某个提交 / 分支比较。

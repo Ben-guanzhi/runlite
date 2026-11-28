@@ -21,12 +21,13 @@ func cmdIDE(argv []string) error {
 	fs := flag.NewFlagSet("ide", flag.ExitOnError)
 	line := fs.Int("line", 0, "光标所在行（complete，1-based）")
 	col := fs.Int("col", 0, "光标所在列（complete，0-based）")
+	lspComplete := fs.Bool("lsp", false, "complete：用 jdtls 的语义补全（未安装时回落到静态候选）")
 	if err := parseFlags(fs, argv); err != nil {
 		return err
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		return errors.New("用法: runlite ide <项目> [show|endpoints|beans|config|check|symbols <关键词>|complete <文件> --line N [--col N]]")
+		return errors.New("用法: runlite ide <项目> [show|endpoints|beans|config|check|symbols <关键词>|complete <文件> --line N [--col N]|definition <文件> --line N|references <文件> --line N|hover <文件> --line N|diagnostics <文件>|lsp]")
 	}
 	key := rest[0]
 	sub := "show"
@@ -132,11 +133,22 @@ func cmdIDE(argv []string) error {
 		}
 	case "complete":
 		if len(args) == 0 || *line <= 0 {
-			return errors.New("用法: runlite ide <项目> complete <文件> --line N [--col N]")
+			return errors.New("用法: runlite ide <项目> complete <文件> --line N [--col N] [--lsp]")
 		}
-		items, err := c.IDEComplete(key, ide.CompletionRequest{Path: args[0], Line: *line, Column: *col})
-		if err != nil {
-			return err
+		req := ide.CompletionRequest{Path: args[0], Line: *line, Column: *col}
+		var items []ide.CompletionItem
+		if *lspComplete {
+			res, err := c.JavaComplete(key, req)
+			if err != nil {
+				return err
+			}
+			items = res.Items
+		} else {
+			var err error
+			items, err = c.IDEComplete(key, req)
+			if err != nil {
+				return err
+			}
 		}
 		if len(items) == 0 {
 			fmt.Println("  没有候选")
@@ -145,8 +157,85 @@ func cmdIDE(argv []string) error {
 		for _, it := range items {
 			fmt.Printf("  %-28s %-10s %s\n", it.Label, it.Kind, it.Detail)
 		}
+	case "definition", "references", "hover":
+		// 语义级查询走 jdtls：需要 --line，缺省按第 1 行处理（悬停类查询常懒得填）。
+		if len(args) == 0 {
+			return fmt.Errorf("用法: runlite ide <项目> %s <文件> --line N [--col N]", sub)
+		}
+		req := ide.PositionRequest{Path: args[0], Line: *line, Column: *col}
+		if req.Line <= 0 {
+			req.Line = 1
+		}
+		if sub == "hover" {
+			h, err := c.JavaHover(key, req)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(h.Text) == "" {
+				fmt.Println("  这里没有可显示的文档")
+				return nil
+			}
+			fmt.Println(h.Text)
+			return nil
+		}
+		var locs []ide.Location
+		if sub == "definition" {
+			locs, err = c.JavaDefinition(key, req)
+		} else {
+			locs, err = c.JavaReferences(key, req)
+		}
+		if err != nil {
+			return err
+		}
+		if len(locs) == 0 {
+			fmt.Println("  没有找到位置（工程可能还没导入完成，或光标不在符号上）")
+			return nil
+		}
+		for _, l := range locs {
+			fmt.Printf("  %s:%d\n", l.File, l.Line)
+		}
+	case "diagnostics":
+		if len(args) == 0 {
+			return errors.New("用法: runlite ide <项目> diagnostics <文件>")
+		}
+		checks, err := c.JavaDiagnostics(key, args[0])
+		if err != nil {
+			return err
+		}
+		if len(checks) == 0 {
+			fmt.Println("  没有诊断")
+			return nil
+		}
+		for _, ck := range checks {
+			fmt.Printf("  %-7s %s:%d  %s\n", ck.Severity, ck.File, ck.Line, ck.Message)
+		}
+	case "lsp":
+		st, err := c.JavaStatus(key)
+		if err != nil {
+			return err
+		}
+		state := "未安装"
+		if st.Available {
+			state = "已安装"
+			if st.Running {
+				state = "运行中"
+				if st.Ready {
+					state = "就绪"
+				}
+			}
+		}
+		fmt.Printf("  jdtls: %s\n", state)
+		if st.Exec != "" {
+			fmt.Printf("  可执行文件: %s\n", st.Exec)
+		}
+		if st.DataDir != "" {
+			fmt.Printf("  索引目录: %s\n", st.DataDir)
+		}
+		if st.Detail != "" {
+			fmt.Printf("  说明: %s\n", st.Detail)
+		}
 	default:
-		return fmt.Errorf("未知 ide 子命令 %q（支持 show/endpoints/beans/config/check/symbols/complete）", sub)
+		return fmt.Errorf("未知 ide 子命令 %q（支持 show/endpoints/beans/config/check/symbols/complete/definition/references/hover/diagnostics/lsp）", sub)
 	}
 	return nil
 }

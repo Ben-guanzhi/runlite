@@ -16,7 +16,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-var toolPathKeys = []string{"java", "mvn", "gradle", "node", "npm", "python"}
+var toolPathKeys = []string{"java", "jdtls", "mvn", "gradle", "node", "npm", "python"}
 
 func (g *gui) doSettings() {
 	if g.win == nil {

@@ -106,11 +106,32 @@ func New(svc *service.Service, token string) *Server {
 	mux.HandleFunc("GET /api/projects/{key}/git/file-log", s.gitFileLog)
 	mux.HandleFunc("GET /api/projects/{key}/git/compare", s.gitCompare)
 	mux.HandleFunc("POST /api/projects/{key}/git/resolve", s.gitResolve)
+	// JDWP 调试：attach、断点、单步、栈与局部变量
+	mux.HandleFunc("POST /api/projects/{key}/debug/attach", s.debugAttach)
+	mux.HandleFunc("GET /api/projects/{key}/debug/status", s.debugStatus)
+	mux.HandleFunc("POST /api/projects/{key}/debug/break", s.debugBreak)
+	mux.HandleFunc("POST /api/projects/{key}/debug/breakpoints/clear", s.debugClearBreakpoints)
+	mux.HandleFunc("POST /api/projects/{key}/debug/resume", s.debugResume)
+	mux.HandleFunc("POST /api/projects/{key}/debug/step", s.debugStep)
+	mux.HandleFunc("GET /api/projects/{key}/debug/stack", s.debugStack)
+	mux.HandleFunc("GET /api/projects/{key}/debug/locals", s.debugLocals)
+	mux.HandleFunc("GET /api/projects/{key}/debug/wait", s.debugWait)
+	mux.HandleFunc("POST /api/projects/{key}/debug/detach", s.debugDetach)
+	// 3-way 逐块合并：读冲突块、按块选择 ours/theirs/both/skip
+	mux.HandleFunc("GET /api/projects/{key}/git/conflicts", s.gitConflicts)
+	mux.HandleFunc("POST /api/projects/{key}/git/resolve-blocks", s.gitResolveBlocks)
 	// IDE 层：Spring 语义模型、补全、诊断、符号跳转、变更列表、提交图
 	mux.HandleFunc("GET /api/projects/{key}/ide/model", s.ideModel)
 	mux.HandleFunc("GET /api/projects/{key}/ide/check", s.ideCheck)
 	mux.HandleFunc("GET /api/projects/{key}/ide/symbols", s.ideSymbols)
 	mux.HandleFunc("POST /api/projects/{key}/ide/complete", s.ideComplete)
+	// Java 语义（jdtls）：状态、定义、引用、悬停、诊断
+	mux.HandleFunc("GET /api/projects/{key}/ide/java/status", s.javaStatus)
+	mux.HandleFunc("POST /api/projects/{key}/ide/definition", s.javaDefinition)
+	mux.HandleFunc("POST /api/projects/{key}/ide/references", s.javaReferences)
+	mux.HandleFunc("POST /api/projects/{key}/ide/hover", s.javaHover)
+	mux.HandleFunc("POST /api/projects/{key}/ide/java/complete", s.javaComplete)
+	mux.HandleFunc("GET /api/projects/{key}/ide/java/diagnostics", s.javaDiagnostics)
 	mux.HandleFunc("GET /api/projects/{key}/changelists", s.changelists)
 	mux.HandleFunc("POST /api/projects/{key}/changelists", s.changelistAction)
 	mux.HandleFunc("GET /api/projects/{key}/git/graph", s.gitGraph)
@@ -133,6 +154,8 @@ func New(svc *service.Service, token string) *Server {
 	mux.HandleFunc("POST /api/projects/{key}/redo", s.redo)
 	// 一次性打包（package / build / jib）
 	mux.HandleFunc("POST /api/projects/{key}/build", s.buildProject)
+	// 测试运行：跑项目自己的 test 任务并解析 JUnit XML
+	mux.HandleFunc("POST /api/projects/{key}/test", s.testProject)
 	// 设置面板读写 settings.json
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
@@ -1254,6 +1277,26 @@ func (s *Server) buildProject(w http.ResponseWriter, r *http.Request) {
 		run = s.waitRun(run.ProjectID, run.ID)
 	}
 	writeJSON(w, http.StatusOK, run)
+}
+
+// testProject 同步等测试跑完。测试可能几分钟，HTTP 客户端要有足够超时；
+// 失败（有断言失败）仍是 200——报告本身就是结果。
+func (s *Server) testProject(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Filter string `json:"filter"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	out, err := s.svc.RunTests(r.PathValue("key"), req.Filter)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ---- 设置 ----

@@ -101,6 +101,11 @@ type Backend interface {
 	IDEModel(key string) (*ide.Model, error)
 	IDECheck(key string) ([]ide.Check, error)
 	IDEComplete(key string, req ide.CompletionRequest) ([]ide.CompletionItem, error)
+	// Java 语义：jdtls 的定义/引用与悬停。
+	JavaDefinition(key string, req ide.PositionRequest) ([]ide.Location, error)
+	JavaHover(key string, req ide.PositionRequest) (*ide.Hover, error)
+	// 测试运行：跑项目自己的 test 任务并解析 JUnit 报告。
+	RunTests(key, filter string) (*service.TestOutcome, error)
 }
 
 type rpcRequest struct {
@@ -1320,6 +1325,94 @@ var tools = []tool{
 				return "没有候选", nil
 			}
 			return obj(map[string]any{"items": items}), nil
+		},
+	},
+	{
+		name:        "test_project",
+		description: "运行项目测试（Maven `mvn test` / Gradle `gradle test`，可用 filter 只跑 Class 或 Class#method），解析 JUnit XML 报告并返回用例结果。同步等待，测试很长时注意超时。",
+		required:    []string{"project"},
+		props: map[string][]string{
+			"project": {"string", "项目 id、id 前缀、名字或所在目录"},
+			"filter":  {"string", "可选：Class 或 Class#method"},
+		},
+		call: func(b Backend, args map[string]any) (string, error) {
+			key := strArg(args, "project")
+			if key == "" {
+				return "", &paramError{"缺少 project"}
+			}
+			out, err := b.RunTests(key, strArg(args, "filter"))
+			if err != nil {
+				return "", err
+			}
+			return obj(map[string]any{
+				"state": out.State, "command": out.Command, "report": out.Report,
+			}), nil
+		},
+	},
+	{
+		name:        "java_definition",
+		description: "语义级跳转（IDEA 的 Ctrl+B）：把文件和光标位置交给 jdtls，返回定义所在的文件:行。需要本机安装 jdtls；工程首次导入可能等几十秒。",
+		required:    []string{"project", "path"},
+		props: map[string][]string{
+			"project": {"string", "项目 id、id 前缀、名字或所在目录"},
+			"path":    {"string", "仓库相对路径"},
+			"line":    {"integer", "1-based 行号（必填）"},
+			"column":  {"integer", "0-based 列号（rune），默认 0"},
+			"content": {"string", "未保存的文件全文；省略则读磁盘"},
+		},
+		call: func(b Backend, args map[string]any) (string, error) {
+			key, path := strArg(args, "project"), strArg(args, "path")
+			if key == "" || path == "" {
+				return "", &paramError{"缺少 project 或 path"}
+			}
+			line, err := intArg(args, "line")
+			if err != nil || line <= 0 {
+				return "", &paramError{"line 必须是正整数"}
+			}
+			col, _ := intArg(args, "column")
+			locs, err := b.JavaDefinition(key, ide.PositionRequest{
+				Path: path, Line: line, Column: col, Content: strArg(args, "content"),
+			})
+			if err != nil {
+				return "", err
+			}
+			if len(locs) == 0 {
+				return "没有找到定义（光标可能不在符号上，或工程还在导入）", nil
+			}
+			return obj(map[string]any{"locations": locs}), nil
+		},
+	},
+	{
+		name:        "java_hover",
+		description: "光标处的 Java 文档（类型、方法签名、注释），由 jdtls 计算，markdown 或纯文本。",
+		required:    []string{"project", "path"},
+		props: map[string][]string{
+			"project": {"string", "项目 id、id 前缀、名字或所在目录"},
+			"path":    {"string", "仓库相对路径"},
+			"line":    {"integer", "1-based 行号（必填）"},
+			"column":  {"integer", "0-based 列号（rune），默认 0"},
+			"content": {"string", "未保存的文件全文；省略则读磁盘"},
+		},
+		call: func(b Backend, args map[string]any) (string, error) {
+			key, path := strArg(args, "project"), strArg(args, "path")
+			if key == "" || path == "" {
+				return "", &paramError{"缺少 project 或 path"}
+			}
+			line, err := intArg(args, "line")
+			if err != nil || line <= 0 {
+				return "", &paramError{"line 必须是正整数"}
+			}
+			col, _ := intArg(args, "column")
+			h, err := b.JavaHover(key, ide.PositionRequest{
+				Path: path, Line: line, Column: col, Content: strArg(args, "content"),
+			})
+			if err != nil {
+				return "", err
+			}
+			if h == nil || strings.TrimSpace(h.Text) == "" {
+				return "这里没有可显示的文档", nil
+			}
+			return h.Text, nil
 		},
 	},
 	{
