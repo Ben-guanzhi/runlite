@@ -1,0 +1,13 @@
+{
+  "name": "runlite-browserless-check",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal Browserless (managed browser) workflow: connect Playwright over CDP and read a public page.",
+  "scripts": {
+    "check": "node check.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

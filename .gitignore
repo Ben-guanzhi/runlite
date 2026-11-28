@@ -3,3 +3,6 @@ dist/
 *.exe
 *.test
 
+# Node tooling (tools/browserless)
+node_modules/
+.env

@@ -35,6 +35,10 @@ const usage = `runlite — 只做 Spring Boot 的本地开发编辑器：写代�
   runlite list
   runlite start <项目> [-c 配置] [-wait] [-- 追加参数]
   runlite build <项目> [-target jib|package|模块] [-wait]
+  runlite test <项目> [--filter Class#method]        # 跑测试并解析 JUnit 报告
+  runlite debug <项目> attach --port 5005             # JDWP 调试：连上一个开着的调试端口
+  runlite debug <项目> break <文件>:<行> | status | resume | step --kind over
+  runlite debug <项目> stack | locals [--frame N] | wait | clear | detach
   runlite refresh <项目>
   runlite stop <项目> [-force]
   runlite restart <项目> [-c 配置]
@@ -57,7 +61,9 @@ const usage = `runlite — 只做 Spring Boot 的本地开发编辑器：写代�
   runlite git <项目> branch -b <新分支> | --merge <分支> | -d <分支>
   runlite git <项目> branches
   runlite git <项目> checkout <分支>
-  runlite ide <项目> [show|endpoints|beans|config|check|symbols <词>|complete <文件> --line N [--col N]]
+  runlite ide <项目> [show|endpoints|beans|config|check|symbols <词>|complete <文件> --line N
+                   |definition <文件> --line N|references <文件> --line N|hover <文件> --line N
+                   |diagnostics <文件>|lsp]
   runlite changelist <项目> [list|new <名>|assign <列表> <文件...>|delete <列表>]
   runlite profiles <项目>
   runlite failure <项目>
@@ -106,6 +112,10 @@ func run(argv []string) error {
 		return cmdStart(rest)
 	case "build":
 		return cmdBuild(rest)
+	case "test":
+		return cmdTest(rest)
+	case "debug":
+		return cmdDebug(rest)
 	case "refresh":
 		return cmdRefresh(rest)
 	case "stop":
@@ -623,6 +633,8 @@ func cmdGit(argv []string) error {
 	tagPush := fs.Bool("push", false, "推送标签（tag）")
 	forcePush := fs.Bool("force-push", false, "强制推送 --force-with-lease（push）")
 	pushTags := fs.Bool("tags", false, "连带推送标签（push）")
+	blocks := fs.String("blocks", "", "resolve-blocks：每个冲突块的选择，逗号分隔（ours/theirs/both/skip）")
+	blocksStage := fs.Bool("stage", true, "resolve-blocks：全部解决后自动 git add")
 	from := fs.String("from", "", "起始版本（compare）")
 	to := fs.String("to", "", "目标版本（compare；省略 = 和 working tree 比）")
 	if err := parseFlags(fs, argv); err != nil {
@@ -1064,6 +1076,47 @@ func cmdGit(argv []string) error {
 			fmt.Printf("  %-10s %s  %s  %-12s %s %s\n", n.Graph,
 				n.Hash[:min(8, len(n.Hash))], n.Date, n.Author, n.Subject, n.Refs)
 		}
+	case "conflicts":
+		if len(paths) == 0 {
+			return errors.New("用法: runlite git <项目> conflicts <文件>")
+		}
+		cf, err := c.GitConflicts(key, paths[0])
+		if err != nil {
+			return err
+		}
+		if len(cf.Blocks) == 0 {
+			fmt.Println("  没有冲突标记")
+			return nil
+		}
+		fmt.Printf("  %d 个冲突块（%s）\n", len(cf.Blocks), cf.Path)
+		for _, b := range cf.Blocks {
+			fmt.Printf("\n  #%d 第 %d 行  我方=%s 对方=%s\n", b.Index+1, b.Line,
+				firstNonEmpty(b.OursLabel, "HEAD"), firstNonEmpty(b.TheirsLabel, "合并分支"))
+			printBlock("我方", b.Ours)
+			if b.HasBase {
+				printBlock("base", b.Base)
+			}
+			printBlock("对方", b.Theirs)
+		}
+		fmt.Println("\n  逐块解决: runlite git <项目> resolve-blocks <文件> --blocks ours,theirs,...")
+	case "resolve-blocks":
+		if len(paths) == 0 || strings.TrimSpace(*blocks) == "" {
+			return errors.New("用法: runlite git <项目> resolve-blocks <文件> --blocks ours,theirs,...")
+		}
+		choices := strings.Split(*blocks, ",")
+		cf, err := c.GitResolveBlocks(key, paths[0], choices, *blocksStage)
+		if err != nil {
+			return err
+		}
+		if n := len(cf.Blocks); n > 0 {
+			fmt.Printf("  已写入；还剩 %d 个冲突块（用 skip 保留的会留在这里）\n", n)
+			return nil
+		}
+		if *blocksStage {
+			fmt.Println("  已解决全部冲突并暂存")
+			return nil
+		}
+		fmt.Println("  已解决全部冲突（未暂存，用 git add 手动加入）")
 	case "resolve":
 		if len(paths) == 0 {
 			return errors.New("用法: runlite git <项目> resolve --side ours|theirs <文件...>")
@@ -1073,7 +1126,7 @@ func cmdGit(argv []string) error {
 		}
 		fmt.Printf("  已按 %s 解决 %s\n", firstNonEmpty(*side, "ours"), strings.Join(paths, ", "))
 	default:
-		return fmt.Errorf("未知 git 子命令 %q（支持 status/diff/add/unstage/discard/commit/push/pull/fetch/log/stash/branch/branches/checkout/rebase/abort/cherry-pick/revert/reset/rename-branch/tag/remote/blame/show/file-log/compare/graph/resolve）", sub)
+		return fmt.Errorf("未知 git 子命令 %q（支持 status/diff/add/unstage/discard/commit/push/pull/fetch/log/stash/branch/branches/checkout/rebase/abort/cherry-pick/revert/reset/rename-branch/tag/remote/blame/show/file-log/compare/graph/conflicts/resolve-blocks/resolve）", sub)
 	}
 	return nil
 }
@@ -1749,4 +1802,21 @@ func cmdMCP(argv []string) error {
 	}
 	fmt.Fprintln(os.Stderr, "runlite mcp: 已接上 daemon，等待 JSON-RPC 消息（每行一条）")
 	return mcp.Serve(os.Stdin, os.Stdout, c)
+}
+
+// printBlock 打印冲突块的一侧，超过 8 行就截断——终端里看的是取舍，不是全量 diff。
+func printBlock(label, text string) {
+	fmt.Println("    " + label + ":")
+	if strings.TrimSpace(text) == "" {
+		fmt.Println("      （空）")
+		return
+	}
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		if i >= 8 {
+			fmt.Printf("      …（共 %d 行）\n", len(lines))
+			return
+		}
+		fmt.Println("      " + l)
+	}
 }

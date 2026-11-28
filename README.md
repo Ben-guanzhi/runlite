@@ -75,8 +75,13 @@ daemon 没在跑时，GUI/TUI 会用同目录的 `runlite.exe` 自动把它拉�
 - **Spring 面板**：端点（含类级 `@RequestMapping` 前缀）、Bean、`@ConfigurationProperties`、
   配置键、静态诊断；选中一行打开对应文件并滚到该行（目标行上方留 3 行上下文）。
   数据来自 daemon 的 `/ide/model`，和 CLI、MCP 是同一份快照。
-- **补全**（`Ctrl+Space`）：按文件类型与光标上下文给注解、工程内类型、`application` 配置键、
-  pom starter；只替换光标前那个词，不改其它文本。
+- **补全**（`Ctrl+Space`）：Java 文件先问 jdtls（方法/字段/局部变量），拿不到再回落到
+  静态候选（注解、工程内类型、`application` 配置键、pom starter）；只替换光标前那个词。
+- **测试运行**：概览工具条的「测试」按钮用项目自己的 `mvn test` / `gradlew test` 跑一遍，
+  解析 JUnit XML 报告并把失败用例与原因列出来；界面不阻塞，测试期间该项目不能同时启动服务。
+- **编辑时实时高亮**：编辑模式下方多一块只读高亮镜像（防抖 250ms），边改边看语法着色。
+- **Java 语义**（jdtls）：预览里点一下位置按 `F12`（编辑模式用光标）跳到定义，`Ctrl+Alt+J`
+  查看语言服务是否安装、是否导入完成。语义来自本机的 Eclipse JDT Language Server，见下文。
 - **Git 工具窗口**（`Alt+9`，见下一节）：IDEA 的分组改动 + diff + 提交/推送/更新/分支/贮藏/历史/提交图/变更列表。
 - **打包**：有 jib 插件执行 `jib` / `jib:build` 推镜像，否则 `package` / `build`；一次性任务，退出码 0 即成功。
 - **重新检测**：把升级前注册的项目补回模块、Profile、JDK 要求与新配置，同时保留用户改过的端口/Profile/名称。
@@ -116,6 +121,10 @@ Git 面板的形状、动作与键位都照 IDEA 的 Git 工具窗口来，不�
 | `Ctrl+T` | 更新项目（可选变基） | Update Project |
 | `Alt+9` | 切到 Git 工具窗口 | Git 工具窗口 |
 | `Ctrl+S` | 保存当前文件 | Save All 的单文件版 |
+
+**冲突**：可以整文件「采用我方 / 采用对方」，也可以「逐块选择…」——一次一块，
+选 ours / theirs / 两者都保留 / 保留标记；全部块解决后自动 `git add`。CLI 对应
+`git <项目> conflicts <文件>` 与 `resolve-blocks --blocks ours,theirs,...`。
 
 **提交窗口**：列出全部改动并给复选框，已暂存的默认勾上；提交前会把勾选项 `add` 一遍，
 所以不必先在别处手动暂存。信息为空会被拒绝（不会去打开一个看不见的编辑器）。
@@ -175,6 +184,7 @@ runlite add <目录> [--name n] [--cmd "..."] [--profile p] [--port 8080]
 runlite list
 runlite start <项目> [-c 配置] [-wait] [-- 追加参数]
 runlite build <项目> [-target jib|package|模块] [-wait]
+runlite test <项目> [--filter Class#method]        # 跑测试并解析 JUnit 报告
 runlite refresh <项目>
 runlite stop <项目> [-force]
 runlite restart <项目> [-c 配置]
@@ -201,9 +211,16 @@ runlite git <项目> remote [add <名> <URL> | remove <名>]
 runlite git <项目> blame <文件> | file-log <文件> [-n 30]
 runlite git <项目> show <提交> [--path 文件] | compare <起始> [--to <目标>] [--path 文件]
 runlite git <项目> resolve --side ours|theirs <文件...>
+runlite git <项目> conflicts <文件>                    # 列出冲突块（逐块合并用）
+runlite git <项目> resolve-blocks <文件> --blocks ours,theirs,both,skip
 runlite git <项目> push [--force-push] [--tags]
 runlite profiles <项目>
 runlite failure <项目>
+runlite ide <项目> definition <文件> --line N [--col N]
+runlite ide <项目> references <文件> --line N [--col N]
+runlite ide <项目> hover <文件> --line N [--col N]
+runlite ide <项目> diagnostics <文件>
+runlite ide <项目> lsp
 runlite files <项目> [路径] [-d 深度]
 runlite view <项目> <文件路径>
 runlite edit <项目> <文件路径> [-- 编辑器]
@@ -261,6 +278,15 @@ runlite mcp
 | GET | `/api/projects/{key}/ide/check` | 静态诊断（`{"checks":[...]}`，无问题为 `[]`） |
 | GET | `/api/projects/{key}/ide/symbols?q=` | 按名字找类型 / Bean / 端点 / 配置前缀 |
 | POST | `/api/projects/{key}/ide/complete` | 补全 `{"path","line","column","content"}`（content 可传未保存全文） |
+| POST | `/api/projects/{key}/ide/java/complete` | **语义补全**（jdtls）`{"path","line","column","content"}` → `{items,source}` |
+| GET | `/api/projects/{key}/ide/java/status` | jdtls 状态：是否安装、是否运行、工程是否导入完成 |
+| POST | `/api/projects/{key}/ide/definition` | 语义跳转 `{"path","line","column","content"}` → `{"locations":[...]}` |
+| POST | `/api/projects/{key}/ide/references` | 引用搜索（含声明），同样的请求体 |
+| POST | `/api/projects/{key}/ide/hover` | 悬停文档 → `{"text"}` |
+| GET | `/api/projects/{key}/ide/java/diagnostics?path=` | 语言服务为某文件推送的诊断（`{"checks":[...]}`） |
+| POST | `/api/projects/{key}/test` | 运行测试 `{"filter":"Class#method"}` → `{state,command,report}`（失败用例仍 200） |
+| GET | `/api/projects/{key}/git/conflicts?path=` | 冲突块（行号、ours/base/theirs、两侧标签） |
+| POST | `/api/projects/{key}/git/resolve-blocks` | 逐块解决 `{"path","choices":["ours","theirs"],"stage":true}` |
 | GET/POST | `/api/projects/{key}/changelists` | 变更列表；POST `{"action":"create|delete|rename|assign","name","newName","paths"}` |
 | GET/POST | `/api/projects/{key}/profiles` `/profile` | 读/切 Spring Profile（空值 = 跟随项目配置） |
 | GET | `/api/projects/{key}/failure` | 从日志提取失败根因 |
@@ -300,12 +326,35 @@ Spring 语义：`spring_model`（端点 / Bean / 配置属性 / 配置键 / 依�
 `spring_complete`（按文件与光标位置给候选，可带未保存全文）。Agent 不用读整个仓库就能定位控制器、
 配置键与重复映射。
 
+Java 语义（需要本机安装 jdtls）：`java_definition`（文件 + 行列 → 定义位置）、`java_hover`
+（类型/方法签名/注释）。和 GUI 的 `F12`、CLI 的 `ide definition` 走同一条会话。
+
+测试运行：`test_project`（`project` / `filter`）跑项目自己的 test 任务并返回 JUnit 报告；
+和 GUI「测试」、CLI `runlite test` 走同一条一次性任务通道。
+
 效果能力同样可用：`list_effects` 拿编号（可选 `path` 过滤），`list_all_effects` 跨项目总览，
 `revert_effect` 支持 `seq`（单条乱序）与 `seqs`（批量数组，按从大到小逐条撤），冲突时返回
 `needForce` 提示、`force=true` 才执行；`redo_effect` 重做最近一条。
 归档搬运：`export_effects_archive` 把效果栈导成 zip 写到本地路径，`import_effects_archive` 把本地
 归档装进指定项目（目标非空需 `replace=true`）——MCP 协议里不传二进制，只在本地路径间搬。
 排查启动失败仍走 `read_logs` + `project_status`。
+
+## Java 语义：接 jdtls
+
+`internal/ide` 的行级扫描负责 Spring 面板，不负责类型系统；真正的 Java 语义来自
+[Eclipse JDT Language Server](https://github.com/eclipse-jdtls/eclipse.jdt.ls)（jdtls）。
+
+- **安装**：把 jdtls 放进 `PATH`（`jdtls` / `jdtls.bat`），或用环境变量 `RUNLITE_JDTLS` 指向启动脚本，
+  或在 `settings.json` 的 `toolPaths.jdtls` 里写路径（GUI 设置面板也能改）。runlite 不下载 JDK，
+  也不自动安装 jdtls。
+- **进程模型**：每个工程最多一个 jdtls，懒启动（第一次定义/引用/悬停时），索引缓存在
+  `~/.runlite/lsp/<项目 id>/`，不往仓库里写文件；daemon 退出时一起关闭。
+- **首次导入**：jdtls 要解析 pom/gradle 并索引依赖，几十秒正常。请求会等 `ServiceReady`，
+  等不到也照发——返回空结果，而不是编造一个位置。
+- **能力**：`definition` / `references` / `hover` / `diagnostics`。列按 UTF-16 code unit 换算，
+  返回的位置过滤到工程内（JDK 源码与 jar 里的类不跳）。补全仍用静态候选，重构/代码动作没有做。
+- **降级**：没装时 `/ide/java/status` 返回 `available:false` 与安装提示；GUI 的 `Ctrl+Alt+J`
+  与 CLI 的 `runlite ide <项目> lsp` 都能直接看到原因。
 
 ## 与 jrunner / IDEA 的差异（有意为之）
 
@@ -317,16 +366,18 @@ Spring 语义：`spring_model`（端点 / Bean / 配置属性 / 配置键 / 依�
   但不像 jrunner 那样允许同一项目多模块并行运行（daemon 里一个项目同时只有一次运行）。
 - **jib**：只负责执行并展示日志；镜像仓库、凭据完全由项目自己的构建文件决定，不解析 `to.image`。
 - **端口识别**：以"进程树是否在监听"为准（`netx`），不是从日志文本里猜。
-- **代码编辑**：预览有高亮与行号，编辑是纯文本编辑框——Fyne 没有 NSTextView / IntelliJ Editor
-  那种"可编辑 + 临时高亮属性"。`Ctrl+Space` 的补全是**静态候选**（Spring 注解、工程内类型、
-  配置键、starter），不是类型推导；重构、检查器、调试器仍不在范围内。
+- **代码编辑**：预览有高亮与行号，编辑是纯文本编辑框，编辑模式下另有一块只读高亮镜像
+  （防抖 250ms）——Fyne 没有 NSTextView / IntelliJ Editor 那种"可编辑 + 临时高亮属性"。
+  `Ctrl+Space` 在 Java 文件上走向 jdtls 语义补全，其余文件用静态候选；`F12` 的定义/
+  引用/悬停来自 jdtls。重构、code action、调试器仍未做。
 - **代码理解**：`internal/ide` 是行级扫描（不是编译器）：跨行注解参数、常量路径、
   lambda 里的调用都可能识别不到。Spring 面板/诊断点一行会打开文件并滚到那一行，
   但预览不画"当前行"底色（TextGrid 的行样式在滚动后会出现半截行，只有记下 file:line）；
-  编辑框本身没有同样的定位（切到编辑就只是全文）。
-- **Git**：动作、分组、提交图与 changelist 对齐 IDEA，但没有 3-way 逐块合并编辑器——冲突时
-  整文件采用我方/对方（然后 `git add`），逐块合并交给外部工具；也没有 reflog、行级历史与
-  annotate gutter（blame 是单独列表）。
+  编辑框里没有独立的滚动偏移可设，定位靠把光标移到该行让 Entry 自己滚进视野（该行可见，
+  不保证页顶对齐、留上下文）。
+- **Git**：动作、分组、提交图与 changelist 对齐 IDEA。冲突支持整文件采用某一侧，也支持
+  逐块选择（ours/theirs/both/skip，全部解决后自动 `git add`），但没有三栏可视化 diff；
+  也没有 reflog、行级历史与 annotate gutter（blame 是单独列表）。
 - **失败摘要**：统一由 daemon 的 `logs.ExtractFailure` 提取，GUI/CLI/MCP 共用一套规则。
 
 ## 两个"可组合性"落到代码里
@@ -433,22 +484,27 @@ GUI 每换一次项目，选中代数 `selEpoch` +1。日志、分支、失败�
 ```
 cmd/runlite/         CLI 入口与全部子命令；ide.go 是 `ide` 与 `changelist` 子命令
 internal/api/        HTTP 面 + client（GUI/CLI/MCP 共用）；ide.go 是 IDE 层端点
-internal/service/    注册表、检测、启停、文件、git、profile、打包的门面；ide.go 是 IDE 门面
+internal/service/    注册表、检测、启停、文件、git、profile、打包的门面；ide.go 是 IDE 门面，
+                     javalang.go 管每工程一个的 jdtls 会话
 internal/ide/        IDE 应用层：Spring 语义快照（java.go/scan.go）、补全（complete.go）、
-                     诊断（check.go）、变更列表（changelist.go）
+                     诊断（check.go）、变更列表（changelist.go）、Java 位置请求类型
+internal/lsp/        LSP 客户端：Content-Length 分帧、请求/通知、诊断缓存、拉启/关闭 jdtls
+internal/testrun/    JUnit XML 解析（surefire / Gradle 共用 schema）
 internal/proc/       进程管理：启动、就绪判定、日志管道、进程树终止
 internal/detect/     项目识别（只认 Spring Boot：Maven/Gradle/Boot jar）、模块、profile、JDK 要求、jib
 internal/logs/       日志环形缓冲、落盘、级别、失败摘要
 internal/git/        HEAD/packed-refs 读取、分支列表、checkout；workspace.go 是 IDEA 风格工作区，
                      idea.go 是其余 Git 窗口动作（rebase/abort、拣选、回退、重置、标签、远端、
                      blame、提交详情、文件历史、版本比较、冲突解决、强制推送），
-                     graph.go 是提交图的 lane 分配
+                     graph.go 是提交图的 lane 分配，merge3.go 是冲突块切分与逐块重写
 internal/fsutil/     项目内文件树与读写（越界拒绝）
 internal/env/        工具链探测与 doctor
 internal/mcp/        MCP（JSON-RPC over stdio）
 gui/                 Fyne 桌面端（独立 module，CGO）
   gitpanel.go        Git 工具窗口（分组改动 / diff / 提交 / 推送 / 分支 / 贮藏 / 历史）
   gitidea.go         提交图 / 变更列表对话框
+  java.go            Java 语义：预览光标、F12 跳转定义、jdtls 状态
+  tests.go           测试运行：过滤输入、后台执行、JUnit 结果对话框
   springpanel.go     Spring 面板（端点 / Bean / 配置 / 诊断）
   complete.go        Ctrl+Space 补全与插入
 ARCHITECTURE.md      分层、扫描器取舍、未来接缝

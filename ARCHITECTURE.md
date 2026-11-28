@@ -42,6 +42,8 @@
 | Spring 语义模型 | `src/main/java` 扫描 + `application*.yml/properties` + `pom.xml`/`build.gradle` | `GET /ide/model`，GUI Spring 面板、`runlite ide`、MCP `spring_model` |
 | 补全 | 模型 + 内置 Boot 配置键目录 + starter 清单 | `POST /ide/complete`，编辑器 `Ctrl+Space`、MCP `spring_complete` |
 | 诊断 | 模型的结构性检查 | `GET /ide/check`，GUI 诊断页、`runlite ide check`、MCP `spring_check` |
+| Java 语义 | jdtls（本机 LSP 服务）+ `internal/lsp` 客户端 | `POST /ide/definition|references|hover|java/complete`、`GET /ide/java/status`，GUI `F12`/`Ctrl+Space`、`runlite ide ...`、MCP `java_definition` / `java_hover` |
+| 测试运行 | `internal/testrun` 解析 surefire/Gradle JUnit XML | `POST /test`，GUI「测试」、`runlite test`、MCP `test_project` |
 
 模型是**按文件签名缓存**的：扫描器先收集候选文件（java / application* /
 pom / gradle），用 `路径+大小+mtime` 算签名；签名不变直接命中，变了才重建。
@@ -58,15 +60,18 @@ pom / gradle），用 `路径+大小+mtime` 算签名；签名不变直接命中
   - `@GetMapping(PATH_CONST)` 这类常量引用无法还原成字面路径；
   - 泛型方法、lambda 里的调用可能被当成方法声明（已被 `=`/控制关键字过滤掉大部分）。
 
-这是一次**明确的工程取舍**：语义级准确度要靠 jdtls，而 jdtls 需要一套 LSP 客户端
-和"可编辑 + 可装饰"的编辑器控件——两者都是本版之外的工程。扫描器的定位是
-"面板数据足够准"，不是"编译器"。
+这是一次**明确的工程取舍**：扫描器的定位是"面板数据足够准"，不是"编译器"。
+需要类型系统的查询（定义/引用/悬停/诊断）交给 jdtls，走 §7 的 LSP 客户端，
+两者互不替代——扫描器给面板，jdtls 给光标。
 
 ## 3. 分层边界
 
 | 层 | 只允许做什么 | 不允许做什么 |
 | --- | --- | --- |
 | `internal/ide` | 只读源码/配置，产出纯数据结构 | 启动进程、执行 git、写用户仓库（changelist 写 `~/.runlite/changelists/`） |
+| `internal/lsp` | 说 LSP：分帧、请求/通知、拉起与关闭 jdtls | 知道 Spring、项目注册表、HTTP |
+| `internal/testrun` | 只解析 JUnit XML 报告 | 启动构建、决定测试框架 |
+| `internal/git` 的 `merge3.go` | 切冲突块、按块重写文本 | 决定用户在 IDE 里点哪个按钮 |
 | `internal/service` | 把 key 解析成目录，组合 ide/git/proc，做缓存 | 解析源码、拼 JSON |
 | `internal/api` | HTTP 契约、参数校验、错误码 | 业务规则 |
 | `cmd/runlite` / `gui` / `tui` | 展示与交互 | 自己保存任何事实（daemon 是唯一事实源） |
@@ -85,24 +90,49 @@ daemon 主目录 `changelists/<projectID>.json`，绝不往用户仓库写 `.run
 - `Workspace.Operation`：merge / rebase / cherry-pick / revert 进行中的状态，
   GUI 标题区据此显示"变基进行中"并提供中止。
 
-冲突解决仍是**整文件 ours/theirs**；3-way 逐块合并需要 diff 编辑器，未做。
+冲突解决有两条路：整文件 ours/theirs（`git resolve`），或**逐块**合并
+（`git/merge3.go`：切冲突标记、按块 ours/theirs/both/skip 重写，全部解决后自动
+`git add`）。逐块版对应 IDEA 的 Merge 窗口的选择语义，只是没有三栏可视化。
 
 ## 5. 客户端如何消费
 
 - **GUI**：新增 `Spring` 标签页（端点 / Bean / 配置属性 / 配置键 / 诊断），
-  选中一行打开对应文件；编辑器 `Ctrl+Space` 弹补全候选，只替换光标前那个词。
-- **CLI**：`runlite ide <项目> [show|endpoints|beans|config|check|symbols|complete]`，
+  选中一行打开对应文件；编辑器 `Ctrl+Space` 弹补全候选，只替换光标前那个词；
+  预览里点位置按 `F12` 跳转定义（jdtls），`Ctrl+Alt+J` 看语言服务状态。
+- **CLI**：`runlite ide <项目> [show|endpoints|beans|config|check|symbols|complete|definition|references|hover|diagnostics|lsp]`，
   `runlite changelist ...`，`runlite git <项目> graph`。
-- **MCP**：`spring_model` / `spring_check` / `spring_complete` / `git_graph`，
-  让 Agent 不必读整个仓库就能知道"有哪些端点、配置键写在哪、哪条映射重复了"。
+- **MCP**：`spring_model` / `spring_check` / `spring_complete` / `java_definition` / `java_hover` /
+  `git_graph`，让 Agent 不必读整个仓库就能知道"有哪些端点、配置键写在哪、哪条映射重复了、
+  这个符号定义在哪"。
 - **TUI**：仍只做启停与日志；IDE 能力通过 CLI/MCP 使用（TUI 的定位没有扩大）。
 
-## 6. 未来的接缝（本版未实现）
+## 6. Java 语义：jdtls 接在哪一层
+
+`internal/lsp` 是一个**只做 LSP 的包**：Content-Length 分帧、请求/通知、诊断缓存、
+拉起/关闭 jdtls。它不知道 Spring、不知道项目注册表；jdtls 的路径（`RUNLITE_JDTLS`、
+`toolPaths.jdtls`、`PATH`）也只在这里解析。
+
+会话由 `internal/service/javalang.go` 管：每个工程一个进程，懒启动，索引缓存在
+`~/.runlite/lsp/<项目 id>/`，daemon `Close` 时一起关。三个非显然的选择：
+
+- **一个工程一个进程**：jdtls 的导入状态属于工作区，共享进程会把两个工程的依赖
+  混在一张索引里；按工程隔离也让“切项目”不需要等重新导入。
+- **请求等 `ServiceReady`，但不等到底**：`language/status` 报告导入完成后才发定义请求；
+  首次导入可能几十秒，超时后照发——jdtls 返回空结果时上层能诚实地说“没找到”，
+  比一直转圈好。
+- **位置换算在这一层做**：LSP 的列是 UTF-16 code unit，客户端给的是 rune 列；
+  `utf16Column` 把两者对齐，返回位置再过滤到工程内（JDK 源码与 jar 不跳）。
+
+进程与协议都在 daemon 里：GUI/CLI/MCP 只发 HTTP，因此不会各自拉起一份 jdtls，
+也不会出现“GUI 能跳、CLI 不能跳”的分裂。
+
+## 7. 未来的接缝
+
+已落地（规划与状态见 [PLAN.md](PLAN.md)）：jdtls 语义补全、测试运行、3-way 逐块合并、
+编辑时实时高亮镜像。剩下的是：
 
 | 方向 | 落点 |
 | --- | --- |
-| 真正的 Java 语义（跳转/重构/类型检查） | `internal/ide` 后面接 jdtls，模型字段不变，多一个 LSP 客户端 |
-| 可编辑 + 高亮 + 补全弹窗 | 替换 Fyne `Entry`，或把编辑区换成 webview + Monaco |
-| 调试（断点/单步） | `internal/proc` 加 JDWP attach，模型里加 "debug config" |
-| 测试运行 | `internal/detect` 生成 test 配置，`service` 解析 surefire 报告 |
-| 3-way 合并 | `internal/git` 输出冲突块，GUI 提供逐块选择 |
+| 重构 / code action | 在 §6 的 LSP 客户端上加 `textDocument/codeAction` + `workspace/applyEdit`，编辑落地走 `internal/effects` 以便撤回 |
+| 单一控件的高亮编辑 | 现在是 `Entry` + 只读高亮镜像；合并成一个控件要替换 Fyne `Entry`，或换 webview + Monaco |
+| 调试（JDWP） | 新 `internal/jdwp`：握手、断点、单步、栈与局部变量；GUI 调试窗口与断点红点在其后（设计见 PLAN.md §5） |
