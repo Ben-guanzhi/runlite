@@ -373,7 +373,15 @@ func (c *Client) handleEventPacket(p *packet) {
 		kind := r.u8()
 		switch kind {
 		case eventBreakpoint, eventSingleStep:
-			_ = r.u32() // requestID
+			reqID := r.u32() // requestID
+			if kind == eventSingleStep && reqID != 0 {
+				// 单步是一次性动作：收到事件后立即撤销请求，否则在随后
+				// Resume 时它会再次触发，把已经恢复的目标再次挂起。
+				cb := &buf{}
+				cb.u8(eventSingleStep)
+				cb.u32(reqID)
+				_, _ = c.callDefault(eventReqSet, eventReqClear, cb.bytes())
+			}
 			thread := r.id(c.sizes.object)
 			loc := r.location()
 			c.pushEvent(Event{Kind: kind, Thread: thread, Location: loc})
@@ -492,6 +500,15 @@ func (c *Client) clearStop() {
 // ---- 断点 ----
 
 func bpKey(sig string, line int) string { return fmt.Sprintf("%s:%d", sig, line) }
+
+// classNameFromSig turns a JNI class signature into the binary name JDWP
+// ClassMatch expects: "LDemo;" -> "Demo", "Ldemo/App;" -> "demo.App".
+func classNameFromSig(sig string) string {
+	if len(sig) < 2 || sig[0] != 'L' {
+		return sig
+	}
+	return strings.ReplaceAll(strings.TrimSuffix(sig[1:], ";"), "/", ".")
+}
 
 // SetBreakpoint 在类签名的第 line 行下断点。类还没加载时登记 ClassPrepare，
 // 等加载后再设；返回值 Pending=true 表示“已排队”。
@@ -707,9 +724,21 @@ func (c *Client) Breakpoints() []Breakpoint {
 // ClearBreakpoint 清掉一个断点请求。
 func (c *Client) ClearBreakpoint(bp Breakpoint) error {
 	if bp.RequestID == 0 {
+		// A pending breakpoint was installed later by onClassPrepare with a
+		// real request ID; the caller still holds the original (ID=0) value.
+		// Look up the installed one by key so the JVM request is actually
+		// cleared — otherwise the breakpoint keeps firing on later iterations.
 		c.bpMu.Lock()
+		installed, found := c.bps[bpKey(bp.Signature, bp.Line)]
 		delete(c.bps, bpKey(bp.Signature, bp.Line))
 		c.bpMu.Unlock()
+		if found && installed.RequestID != 0 {
+			b := &buf{}
+			b.u8(eventBreakpoint)
+			b.u32(uint32(installed.RequestID))
+			_, err := c.callDefault(eventReqSet, eventReqClear, b.bytes())
+			return err
+		}
 		return nil
 	}
 	b := &buf{}
@@ -734,7 +763,9 @@ func (c *Client) ensureClassPrepare(sig string) error {
 	mods := &buf{}
 	if os.Getenv("RUNLITE_JDWP_ALL_PREPARE") == "" {
 		mods.u8(ModClassMatch)
-		mods.str(sig)
+		// ClassPrepare 的 ClassMatch 匹配的是类名（JDWP "class name"，如 Demo），
+		// 不是 JNI 签名（LDemo;）。传签名会永远匹配不到，目标一路跑到结束。
+		mods.str(classNameFromSig(sig))
 	}
 	// 按 ALL 挂起：类刚准备好时程序马上就会执行到它，如果不停下来装断点，
 	// 小方法的执行比安装快得多（实测迷你 Demo 在 ClassPrepare 后一个回合就跑完了）。
@@ -796,7 +827,8 @@ func (c *Client) Step(thread ID, depth int, mods byte) error {
 	b.id(thread, c.sizes.object)
 	b.u32(1) // StepSize.LINE 默认行单步
 	b.u32(uint32(depth))
-	if _, err := c.requestEvent(eventSingleStep, suspendAll, b, 1); err != nil {
+	_, err := c.requestEvent(eventSingleStep, suspendAll, b, 1)
+	if err != nil {
 		return err
 	}
 	return c.Resume()

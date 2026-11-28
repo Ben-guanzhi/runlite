@@ -379,9 +379,10 @@ func TestPendingBreakpointWaitsForClassPrepare(t *testing.T) {
 	if set.kind != eventClassPrepare {
 		t.Fatalf("应登记 ClassPrepare，实际 kind=%d", set.kind)
 	}
-	// ClassMatch 修饰符带上类签名
-	if got := string(set.raw[len(set.raw)-len("Ldemo/Late;"):]); got != "Ldemo/Late;" {
-		t.Fatalf("ClassMatch 签名丢了: %q", got)
+	// ClassMatch 修饰符带的是 JDWP 类名（demo.Late），不是 JNI 签名（Ldemo/Late;）。
+	want := "demo.Late"
+	if got := string(set.raw[len(set.raw)-len(want):]); got != want {
+		t.Fatalf("ClassMatch 类名不对: %q，期望 %q", got, want)
 	}
 
 	vm.mu.Lock()
