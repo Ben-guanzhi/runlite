@@ -2,6 +2,8 @@ module runlite/tui
 
 go 1.27
 
+toolchain go1.27.4
+
 require (
 	github.com/charmbracelet/bubbles v0.21.0
 	github.com/charmbracelet/bubbletea v1.3.5

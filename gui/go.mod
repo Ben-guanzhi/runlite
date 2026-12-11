@@ -2,6 +2,8 @@ module runlite/gui
 
 go 1.27
 
+toolchain go1.27.4
+
 require (
 	fyne.io/fyne/v2 v2.8.2
 	runlite v0.0.0
